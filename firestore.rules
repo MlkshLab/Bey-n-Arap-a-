@@ -1,0 +1,225 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Helpers
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isVerified() { return isSignedIn() && request.auth.token.email_verified == true; }
+    function isOwner(userId) { return isVerified() && request.auth.uid == userId; }
+    function isValidId(id) { return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+
+    function isValidSettings(s) {
+      return s is map
+        && s.keys().hasAll(['theme', 'arabicFont', 'fontSize', 'showColorCoding', 'showHarakat', 'playbackSpeed', 'ttsMode'])
+        && s.keys().hasOnly(['theme', 'arabicFont', 'fontSize', 'showColorCoding', 'showHarakat', 'playbackSpeed', 'ttsMode'])
+        && s.theme in ['light', 'dark']
+        && s.arabicFont in ['scheherazade', 'amiri']
+        && s.fontSize in ['md', 'lg', 'xl']
+        && s.showColorCoding is bool
+        && s.showHarakat is bool
+        && s.playbackSpeed in ['normal', 'slow']
+        && s.ttsMode in ['auto', 'studio', 'browser'];
+    }
+
+    function isValidStats(st) {
+      return st is map
+        && st.keys().hasAll(['storiesCompleted', 'sentencesSolved', 'wordsReviewed', 'streakDays', 'lastActiveDate'])
+        && st.keys().hasOnly(['storiesCompleted', 'sentencesSolved', 'wordsReviewed', 'streakDays', 'lastActiveDate'])
+        && st.storiesCompleted is number && st.storiesCompleted >= 0 && st.storiesCompleted <= 100000
+        && st.sentencesSolved is number && st.sentencesSolved >= 0 && st.sentencesSolved <= 100000
+        && st.wordsReviewed is number && st.wordsReviewed >= 0 && st.wordsReviewed <= 500000
+        && st.streakDays is number && st.streakDays >= 0 && st.streakDays <= 10000
+        && st.lastActiveDate is string && st.lastActiveDate.size() <= 32;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'settings', 'stats', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'settings', 'stats', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && isValidSettings(data.settings)
+        && isValidStats(data.stats)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVocabularyItem(data, userId, wordId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'arabic', 'arabicBare', 'phonetic', 'root', 'pattern',
+          'pos', 'attachedPronoun', 'meaningTr', 'exampleSentence',
+          'easeFactor', 'intervalDays', 'repetitions', 'nextReviewAt', 'lastReviewedAt',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'arabic', 'arabicBare', 'phonetic', 'root', 'pattern',
+          'pos', 'attachedPronoun', 'meaningTr', 'exampleSentence',
+          'easeFactor', 'intervalDays', 'repetitions', 'nextReviewAt', 'lastReviewedAt',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id) && data.id == wordId
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == userId
+        && data.arabic is string && data.arabic.size() >= 1 && data.arabic.size() <= 120
+        && data.arabicBare is string && data.arabicBare.size() >= 1 && data.arabicBare.size() <= 120
+        && data.phonetic is string && data.phonetic.size() <= 160
+        && data.root is string && data.root.size() <= 40
+        && data.pattern is string && data.pattern.size() <= 80
+        && data.pos in ['isim', 'fiil', 'harf']
+        && data.attachedPronoun is string && data.attachedPronoun.size() <= 80
+        && data.meaningTr is string && data.meaningTr.size() >= 1 && data.meaningTr.size() <= 240
+        && data.exampleSentence is string && data.exampleSentence.size() <= 400
+        && data.easeFactor is number && data.easeFactor >= 1.0 && data.easeFactor <= 5.0
+        && data.intervalDays is number && data.intervalDays >= 0 && data.intervalDays <= 36500
+        && data.repetitions is number && data.repetitions >= 0 && data.repetitions <= 10000
+        && data.nextReviewAt is number && data.nextReviewAt >= 0
+        && data.lastReviewedAt is number && data.lastReviewedAt >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLearningProgress(data, userId, itemId) {
+      return data.keys().hasAll(['id', 'ownerId', 'itemType', 'itemId', 'score', 'completedAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'itemType', 'itemId', 'score', 'completedAt', 'createdAt', 'updatedAt'])
+        && isValidId(data.id) && data.id == itemId
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == userId
+        && data.itemType in ['story', 'dialogue', 'sentence', 'lesson']
+        && data.itemId is string && data.itemId.size() >= 1 && data.itemId.size() <= 128
+        && data.score is number && data.score >= 0 && data.score <= 1000
+        && data.completedAt is number && data.completedAt >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomStory(data, userId, storyId) {
+      return data.keys().hasAll(['id', 'ownerId', 'title', 'titleTr', 'level', 'topic', 'sentences', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'title', 'titleTr', 'level', 'topic', 'sentences', 'createdAt', 'updatedAt'])
+        && isValidId(data.id) && data.id == storyId
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == userId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.titleTr is string && data.titleTr.size() >= 1 && data.titleTr.size() <= 200
+        && data.level in ['A1', 'A2', 'B1', 'B2']
+        && data.topic is string && data.topic.size() >= 1 && data.topic.size() <= 120
+        && data.sentences is list && data.sentences.size() >= 1 && data.sentences.size() <= 30 && data.sentences[0] is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomExercise(data, userId, exerciseId) {
+      return data.keys().hasAll(['id', 'ownerId', 'level', 'grammarTopic', 'promptTr', 'correctArabic', 'grammarHintTr', 'words', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'level', 'grammarTopic', 'promptTr', 'correctArabic', 'grammarHintTr', 'words', 'createdAt', 'updatedAt'])
+        && isValidId(data.id) && data.id == exerciseId
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == userId
+        && data.level in ['A1', 'A2', 'B1', 'B2']
+        && data.grammarTopic is string && data.grammarTopic.size() >= 1 && data.grammarTopic.size() <= 160
+        && data.promptTr is string && data.promptTr.size() >= 1 && data.promptTr.size() <= 300
+        && data.correctArabic is string && data.correctArabic.size() >= 1 && data.correctArabic.size() <= 400
+        && data.grammarHintTr is string && data.grammarHintTr.size() >= 1 && data.grammarHintTr.size() <= 600
+        && data.words is list && data.words.size() >= 1 && data.words.size() <= 24 && data.words[0] is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // User Profiles (Strict Owner Only - no public list)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['settings', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['stats', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['settings', 'stats', 'displayName', 'updatedAt'])
+        );
+      allow delete: if false;
+
+      // Vocabulary Subcollection (Kelime Kumbarası & SM-2)
+      match /vocabulary/{wordId} {
+        allow get: if isValidId(userId) && isValidId(wordId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(wordId)
+          && isOwner(userId)
+          && isValidVocabularyItem(incoming(), userId, wordId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(userId) && isValidId(wordId)
+          && isOwner(userId)
+          && isValidVocabularyItem(incoming(), userId, wordId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['easeFactor', 'intervalDays', 'repetitions', 'nextReviewAt', 'lastReviewedAt', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['meaningTr', 'exampleSentence', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(wordId) && isOwner(userId);
+      }
+
+      // Learning Progress Subcollection
+      match /progress/{itemId} {
+        allow get: if isValidId(userId) && isValidId(itemId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(itemId)
+          && isOwner(userId)
+          && isValidLearningProgress(incoming(), userId, itemId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isValidId(userId) && isValidId(itemId)
+          && isOwner(userId)
+          && isValidLearningProgress(incoming(), userId, itemId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['score', 'completedAt', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(itemId) && isOwner(userId);
+      }
+
+      // Custom AI-Generated Stories Subcollection
+      match /customStories/{storyId} {
+        allow get: if isValidId(userId) && isValidId(storyId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(storyId)
+          && isOwner(userId)
+          && isValidCustomStory(incoming(), userId, storyId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(storyId) && isOwner(userId);
+      }
+
+      // Custom AI-Generated Sentence Exercises Subcollection
+      match /customExercises/{exerciseId} {
+        allow get: if isValidId(userId) && isValidId(exerciseId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(exerciseId)
+          && isOwner(userId)
+          && isValidCustomExercise(incoming(), userId, exerciseId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(exerciseId) && isOwner(userId);
+      }
+    }
+  }
+}

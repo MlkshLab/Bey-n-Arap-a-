@@ -1,0 +1,304 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User preferences and learning statistics for Arabic Learning Studio.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name",
+          "maxLength": 120
+        },
+        "settings": {
+          "type": "object",
+          "description": "User reading and theme preferences"
+        },
+        "stats": {
+          "type": "object",
+          "description": "Aggregate learning statistics"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "settings", "stats", "createdAt", "updatedAt"]
+    },
+    "VocabularyItem": {
+      "title": "VocabularyItem",
+      "description": "Saved Arabic word in user's vocabulary bank with SM-2 spaced repetition state.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "arabic": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "arabicBare": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "phonetic": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "root": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "pattern": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "pos": {
+          "type": "string",
+          "enum": ["isim", "fiil", "harf"]
+        },
+        "attachedPronoun": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "meaningTr": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "exampleSentence": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "easeFactor": {
+          "type": "number"
+        },
+        "intervalDays": {
+          "type": "number"
+        },
+        "repetitions": {
+          "type": "number"
+        },
+        "nextReviewAt": {
+          "type": "number"
+        },
+        "lastReviewedAt": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "arabic",
+        "arabicBare",
+        "phonetic",
+        "root",
+        "pattern",
+        "pos",
+        "attachedPronoun",
+        "meaningTr",
+        "exampleSentence",
+        "easeFactor",
+        "intervalDays",
+        "repetitions",
+        "nextReviewAt",
+        "lastReviewedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LearningProgress": {
+      "title": "LearningProgress",
+      "description": "Completed stories, dialogues, or sentence exercises.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "itemType": {
+          "type": "string",
+          "enum": ["story", "dialogue", "sentence", "lesson"]
+        },
+        "itemId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "score": {
+          "type": "number"
+        },
+        "completedAt": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "itemType", "itemId", "score", "completedAt", "createdAt", "updatedAt"]
+    },
+    "CustomStory": {
+      "title": "CustomStory",
+      "description": "User-generated leveled Arabic stories synced across devices.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "titleTr": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "level": {
+          "type": "string",
+          "enum": ["A1", "A2", "B1", "B2"]
+        },
+        "topic": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "sentences": {
+          "type": "array",
+          "maxLength": 30
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "title", "titleTr", "level", "topic", "sentences", "createdAt", "updatedAt"]
+    },
+    "CustomExercise": {
+      "title": "CustomExercise",
+      "description": "User-generated Arabic sentence building exercises synced across devices.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "level": {
+          "type": "string",
+          "enum": ["A1", "A2", "B1", "B2"]
+        },
+        "grammarTopic": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "promptTr": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "correctArabic": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "grammarHintTr": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "words": {
+          "type": "array",
+          "maxLength": 24
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "level",
+        "grammarTopic",
+        "promptTr",
+        "correctArabic",
+        "grammarHintTr",
+        "words",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile, reading preferences, and aggregate learning stats."
+    },
+    "/users/{userId}/vocabulary/{wordId}": {
+      "schema": { "$ref": "#/entities/VocabularyItem" },
+      "description": "User's saved Arabic vocabulary flashcards and SM-2 intervals."
+    },
+    "/users/{userId}/progress/{itemId}": {
+      "schema": { "$ref": "#/entities/LearningProgress" },
+      "description": "User's completed stories, dialogues, and sentence exercises."
+    },
+    "/users/{userId}/customStories/{storyId}": {
+      "schema": { "$ref": "#/entities/CustomStory" },
+      "description": "User's AI-generated leveled Arabic stories."
+    },
+    "/users/{userId}/customExercises/{exerciseId}": {
+      "schema": { "$ref": "#/entities/CustomExercise" },
+      "description": "User's AI-generated sentence building exercises."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Beyân — Arapça Öğrenme Stüdyosu",
+  "description": "Türkçe konuşanlar için renk kodlu Sarf & Nahiv okuma, harekesiz pratik, seviyeli hikâyeler, Fasîh Arapça diyaloglar ve aralıklı tekrar destekli mobil öncelikli Arapça öğrenme stüdyosu.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

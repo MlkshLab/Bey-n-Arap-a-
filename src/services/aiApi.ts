@@ -1,0 +1,299 @@
+import type {
+  ArabicSentence,
+  ArabicToken,
+  CEFRLevel,
+  DialogueTopic,
+  IrabDocument,
+  LeveledStory,
+  SentenceExercise,
+  WordTasrifResult,
+} from '../types/arabic';
+import { getCachedAI, setCachedAI } from './cacheDb';
+
+async function postJson<T>(url: string, body: unknown, retries = 1): Promise<T> {
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 65000);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        if (attempt < retries) {
+          await new Promise((r) => setTimeout(r, 900));
+          continue;
+        }
+        throw new Error('Sunucu yanıtı zaman aşımına uğradı. Lütfen Tekrar Dene butonuna dokunun.');
+      }
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data) {
+        if (res.status >= 500 && attempt < retries) {
+          await new Promise((r) => setTimeout(r, 900));
+          continue;
+        }
+        throw new Error(data?.error || 'İstek işlenirken bir hata oluştu.');
+      }
+      return data as T;
+    } catch (err) {
+      clearTimeout(timeoutId);
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        lastError = new Error('İstek zaman aşımına uğradı. Lütfen tekrar deneyin.');
+      } else {
+        lastError = err instanceof Error ? err : new Error('Bağlantı hatası oluştu.');
+      }
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 900));
+        continue;
+      }
+    }
+  }
+  throw lastError || new Error('İstek işlenemedi.');
+}
+
+export async function analyzeArabicPassage(text: string): Promise<ArabicSentence[]> {
+  const clean = text.trim();
+  const key = `passage_v5:${clean}`;
+  const cached = await getCachedAI<ArabicSentence[]>(key);
+  if (cached) return cached;
+
+  const data = await postJson<{ sentences: ArabicSentence[] }>('/api/passage/analyze', { text: clean });
+  if (data.sentences?.length) {
+    await setCachedAI(key, data.sentences);
+  }
+  return data.sentences || [];
+}
+
+const inFlightWordRequests = new Map<string, Promise<ArabicToken>>();
+const inFlightTasrifRequests = new Map<string, Promise<WordTasrifResult>>();
+
+export async function analyzeArabicWord(word: string, context = ''): Promise<ArabicToken> {
+  const cleanWord = word.trim();
+  const cleanContext = context.trim().slice(0, 120);
+  const key = `word_v6:${cleanWord}:${cleanContext}`;
+
+  const cached = await getCachedAI<ArabicToken>(key);
+  if (
+    cached &&
+    cached.surface &&
+    cached.pattern &&
+    cached.siga &&
+    cached.meaningTr &&
+    cached.meaningTr !== 'Kelime tahlili' &&
+    (cached.pos === 'harf' || (cached.root && cached.root !== '-'))
+  ) {
+    return cached;
+  }
+
+  const existing = inFlightWordRequests.get(key);
+  if (existing) return existing;
+
+  const requestPromise = (async () => {
+    const data = await postJson<{ token: ArabicToken; crossVerified?: boolean }>('/api/word/analyze', {
+      word: cleanWord,
+      context: cleanContext,
+    });
+    if (
+      data.token &&
+      data.crossVerified !== false &&
+      data.token.surface &&
+      data.token.pattern &&
+      data.token.siga &&
+      data.token.meaningTr &&
+      data.token.meaningTr !== 'Kelime tahlili' &&
+      (data.token.pos === 'harf' || (data.token.root && data.token.root !== '-'))
+    ) {
+      await setCachedAI(key, data.token);
+    }
+    return data.token;
+  })().finally(() => {
+    inFlightWordRequests.delete(key);
+  });
+
+  inFlightWordRequests.set(key, requestPromise);
+  return requestPromise;
+}
+
+export async function fetchWordTasrif(
+  word: string,
+  root = '',
+  context = ''
+): Promise<WordTasrifResult> {
+  const cleanWord = word.trim();
+  const cleanRoot = root.trim();
+  const key = `tasrif_v5:${cleanWord}:${cleanRoot}`;
+
+  const cached = await getCachedAI<WordTasrifResult>(key);
+  if (
+    cached &&
+    Array.isArray(cached.muttaride) &&
+    cached.muttaride.length === 14 &&
+    Array.isArray(cached.muhtelife) &&
+    cached.muhtelife.length === 24
+  ) {
+    return cached;
+  }
+
+  const existing = inFlightTasrifRequests.get(key);
+  if (existing) return existing;
+
+  const requestPromise = (async () => {
+    const data = await postJson<{ tasrif: WordTasrifResult }>('/api/word/tasrif', {
+      word: cleanWord,
+      root: cleanRoot,
+      context: context.trim(),
+    });
+    if (data.tasrif) {
+      await setCachedAI(key, data.tasrif);
+      if (data.tasrif.root && data.tasrif.root !== '-' && data.tasrif.root !== cleanRoot) {
+        await setCachedAI(`tasrif_v5:${cleanWord}:${data.tasrif.root}`, data.tasrif);
+      }
+    }
+    return data.tasrif;
+  })().finally(() => {
+    inFlightTasrifRequests.delete(key);
+  });
+
+  inFlightTasrifRequests.set(key, requestPromise);
+  return requestPromise;
+}
+
+export async function generateLeveledStory(level: CEFRLevel, topic: string): Promise<LeveledStory> {
+  const cleanTopic = topic.trim() || 'Günlük Hayat';
+  const key = `story:${level}:${cleanTopic.toLowerCase()}`;
+  const cached = await getCachedAI<LeveledStory>(key);
+  if (cached) return cached;
+
+  const data = await postJson<{ story: LeveledStory }>('/api/stories/generate', {
+    level,
+    topic: cleanTopic,
+  });
+  if (data.story) {
+    await setCachedAI(key, data.story);
+  }
+  return data.story;
+}
+
+export async function generateDialogue(topic: string): Promise<DialogueTopic> {
+  const cleanTopic = topic.trim() || 'Kütüphane Sohbeti';
+  const key = `dialogue:${cleanTopic.toLowerCase()}`;
+  const cached = await getCachedAI<DialogueTopic>(key);
+  if (cached) return cached;
+
+  const data = await postJson<{ dialogue: DialogueTopic }>('/api/dialogues/generate', {
+    topic: cleanTopic,
+  });
+  if (data.dialogue) {
+    await setCachedAI(key, data.dialogue);
+  }
+  return data.dialogue;
+}
+
+export async function generateSentenceExercises(
+  level: CEFRLevel,
+  grammarTopic: string
+): Promise<SentenceExercise[]> {
+  const key = `sentences_v2:${level}:${grammarTopic.toLowerCase()}:${Math.floor(Date.now() / (1000 * 60 * 30))}`;
+  const cached = await getCachedAI<SentenceExercise[]>(key);
+  if (cached) return cached;
+
+  const data = await postJson<{ exercises: SentenceExercise[] }>('/api/sentences/generate', {
+    level,
+    grammarTopic,
+  });
+  if (data.exercises?.length) {
+    await setCachedAI(key, data.exercises);
+  }
+  return data.exercises || [];
+}
+
+export async function generateClassicalDrill(
+  lessonId: string,
+  lessonTitle: string,
+  bookRef: string,
+  variation = 0
+): Promise<import('../types/arabic').ClassicalSentenceExample> {
+  const key = `classical_drill:${lessonId}:${variation % 5}`;
+  const cached = await getCachedAI<import('../types/arabic').ClassicalSentenceExample>(key);
+  if (cached) return cached;
+
+  const data = await postJson<{ example: import('../types/arabic').ClassicalSentenceExample }>(
+    '/api/classical/drill',
+    { lessonId, lessonTitle, bookRef, variation }
+  );
+  if (data.example) {
+    await setCachedAI(key, data.example);
+  }
+  return data.example;
+}
+
+export interface HocaDeepResponse {
+  kirikMana: string;
+  detailedExplanation: string;
+  examples: Array<{
+    arabic: string;
+    meaningTr: string;
+  }>;
+}
+
+export async function askClassicalHoca(
+  bookTitle: string,
+  sectionTitle: string,
+  arabicMatn: string,
+  question: string
+): Promise<HocaDeepResponse> {
+  const cleanQ = question.trim();
+  const key = `ask_hoca:${bookTitle}:${arabicMatn.slice(0, 60)}:${cleanQ.toLowerCase()}`;
+  const cached = await getCachedAI<HocaDeepResponse>(key);
+  if (cached) return cached;
+
+  const data = await postJson<{ response: HocaDeepResponse }>('/api/classical/ask-hoca', {
+    bookTitle,
+    sectionTitle,
+    arabicMatn,
+    question: cleanQ,
+  });
+  if (data.response) {
+    await setCachedAI(key, data.response);
+  }
+  return data.response;
+}
+
+const inFlightIrabRequests = new Map<string, Promise<IrabDocument>>();
+
+export async function analyzeArabicIrab(text: string): Promise<IrabDocument> {
+  const clean = text.trim();
+  const key = `irab_v1:${clean}`;
+  const cached = await getCachedAI<IrabDocument>(key);
+  if (cached && Array.isArray(cached.sentences) && cached.sentences.length > 0) {
+    return cached;
+  }
+
+  const existing = inFlightIrabRequests.get(key);
+  if (existing) return existing;
+
+  const requestPromise = (async () => {
+    const data = await postJson<{ document: IrabDocument }>('/api/irab/analyze', {
+      text: clean,
+    });
+    if (data.document && Array.isArray(data.document.sentences) && data.document.sentences.length > 0) {
+      await setCachedAI(key, data.document);
+    }
+    return data.document;
+  })().finally(() => {
+    inFlightIrabRequests.delete(key);
+  });
+
+  inFlightIrabRequests.set(key, requestPromise);
+  return requestPromise;
+}
+
