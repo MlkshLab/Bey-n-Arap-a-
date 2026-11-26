@@ -23,7 +23,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import type { AppSettings, LeveledStory, UserStats, VocabularyCard } from '../types/arabic';
+import type { AppSettings, DialogueTopic, LeveledStory, UserStats, VocabularyCard } from '../types/arabic';
 import { sanitizeFirestoreId } from '../utils/arabicText';
 
 const app = initializeApp(firebaseConfig);
@@ -503,5 +503,108 @@ export async function saveProgressToCloud(
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function deleteProgressFromCloud(
+  uid: string,
+  itemType: 'story' | 'dialogue' | 'sentence' | 'lesson',
+  itemId: string
+): Promise<void> {
+  const safeId = sanitizeFirestoreId(`${itemType}_${itemId}`);
+  const docPath = `users/${uid}/progress/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'progress', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+}
+
+export function subscribeCustomDialogues(
+  uid: string,
+  onData: (dialogues: DialogueTopic[]) => void
+): Unsubscribe {
+  const colPath = `users/${uid}/customDialogues`;
+  const q = query(collection(db, colPath), where('ownerId', '==', uid));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: DialogueTopic[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: data.id,
+          category: data.category || 'Özel',
+          level: data.level || 'A2',
+          title: data.title || 'Özel Diyalog',
+          titleAr: data.titleAr || 'حِوَارٌ',
+          subtitle: data.subtitle || '',
+          isCustom: true,
+          keyExpressions: Array.isArray(data.keyExpressions) ? data.keyExpressions : [],
+          lines: Array.isArray(data.lines) ? data.lines : [],
+        };
+      });
+      onData(items);
+    },
+    (error) => {
+      logFirestoreError(error, OperationType.LIST, colPath);
+    }
+  );
+}
+
+export async function saveCustomDialogueToCloud(
+  uid: string,
+  dialogue: DialogueTopic
+): Promise<void> {
+  const safeId = sanitizeFirestoreId(dialogue.id);
+  const docPath = `users/${uid}/customDialogues/${safeId}`;
+  const ref = doc(db, 'users', uid, 'customDialogues', safeId);
+  try {
+    if (!Array.isArray(dialogue.lines) || dialogue.lines.length === 0) return;
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) return;
+
+    const validLevel =
+      dialogue.level === 'A1' ||
+      dialogue.level === 'A2' ||
+      dialogue.level === 'B1' ||
+      dialogue.level === 'B2'
+        ? dialogue.level
+        : 'A2';
+
+    const cleanKeyExpressions = Array.isArray(dialogue.keyExpressions)
+      ? dialogue.keyExpressions.slice(0, 10).map((expr) => ({
+          arabic: clampString(expr.arabic, 200, ''),
+          meaningTr: clampString(expr.meaningTr, 240, ''),
+        }))
+      : [];
+
+    await setDoc(ref, {
+      id: safeId,
+      ownerId: uid,
+      category: clampString(dialogue.category, 80, 'Özel') || 'Özel',
+      level: validLevel,
+      title: clampString(dialogue.title, 200, 'Özel Diyalog') || 'Özel Diyalog',
+      titleAr: clampString(dialogue.titleAr, 200, 'حِوَارٌ') || 'حِوَارٌ',
+      subtitle: clampString(dialogue.subtitle, 300),
+      keyExpressions: cleanKeyExpressions,
+      lines: dialogue.lines.slice(0, 30),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, docPath);
+  }
+}
+
+export async function deleteCustomDialogueFromCloud(
+  uid: string,
+  dialogueId: string
+): Promise<void> {
+  const safeId = sanitizeFirestoreId(dialogueId);
+  const docPath = `users/${uid}/customDialogues/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'customDialogues', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
   }
 }

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BookmarkCheck,
   BookmarkPlus,
@@ -12,7 +12,7 @@ import {
 import type { ArabicToken, AppSettings } from '../types/arabic';
 import { getPosColorClasses, getPosLabelTr, stripHarakat } from '../utils/arabicText';
 import { resolveTokenSiga } from '../data/sarfVerificationEngine';
-import { speakArabic } from '../services/speechService';
+import { speakArabic, stopSpeech } from '../services/speechService';
 import { WordTasrifPanel } from './WordTasrifPanel';
 
 interface WordInspectorSheetProps {
@@ -39,11 +39,16 @@ export const WordInspectorSheet: React.FC<WordInspectorSheetProps> = ({
   const [audioErr, setAudioErr] = useState<string | null>(null);
   const [showTasrif, setShowTasrif] = useState(false);
   const [tasrifTargetWord, setTasrifTargetWord] = useState<string>('');
+  const playTokenRef = useRef(0);
 
   const defaultTasrifWord =
     token?.attachedPronoun && token?.stem ? token.stem : token?.surface || '';
 
   useEffect(() => {
+    playTokenRef.current += 1;
+    stopSpeech();
+    setIsSpeaking(false);
+    setSpeakingAlt(null);
     setShowTasrif(false);
     setAudioErr(null);
     setTasrifTargetWord(
@@ -51,15 +56,32 @@ export const WordInspectorSheet: React.FC<WordInspectorSheetProps> = ({
     );
   }, [token?.id, token?.surface, token?.stem, token?.attachedPronoun]);
 
+  useEffect(() => {
+    return () => {
+      playTokenRef.current += 1;
+      stopSpeech();
+    };
+  }, []);
+
   if (!token && !isLoading) return null;
 
   const fontClass =
     settings.arabicFont === 'amiri' ? 'font-arabic-amiri' : 'font-arabic-scheherazade';
   const tokenSiga = token ? resolveTokenSiga(token) : '';
 
+  const handleClose = () => {
+    playTokenRef.current += 1;
+    stopSpeech();
+    setIsSpeaking(false);
+    setSpeakingAlt(null);
+    onClose();
+  };
+
   const handlePlay = async () => {
     if (!token) return;
+    const reqToken = ++playTokenRef.current;
     setAudioErr(null);
+    setSpeakingAlt(null);
     setIsSpeaking(true);
     try {
       await speakArabic(token.surface, {
@@ -67,14 +89,20 @@ export const WordInspectorSheet: React.FC<WordInspectorSheetProps> = ({
         mode: settings.ttsMode,
       });
     } catch (err) {
-      setAudioErr(err instanceof Error ? err.message : 'Seslendirme başarısız oldu.');
+      if (playTokenRef.current === reqToken) {
+        setAudioErr(err instanceof Error ? err.message : 'Seslendirme başarısız oldu.');
+      }
     } finally {
-      setIsSpeaking(false);
+      if (playTokenRef.current === reqToken) {
+        setIsSpeaking(false);
+      }
     }
   };
 
   const handlePlayAlt = async (arabicText: string) => {
+    const reqToken = ++playTokenRef.current;
     setAudioErr(null);
+    setIsSpeaking(false);
     setSpeakingAlt(arabicText);
     try {
       await speakArabic(arabicText, {
@@ -82,16 +110,20 @@ export const WordInspectorSheet: React.FC<WordInspectorSheetProps> = ({
         mode: settings.ttsMode,
       });
     } catch (err) {
-      setAudioErr(err instanceof Error ? err.message : 'Seslendirme başarısız oldu.');
+      if (playTokenRef.current === reqToken) {
+        setAudioErr(err instanceof Error ? err.message : 'Seslendirme başarısız oldu.');
+      }
     } finally {
-      setSpeakingAlt(null);
+      if (playTokenRef.current === reqToken) {
+        setSpeakingAlt(null);
+      }
     }
   };
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/45 backdrop-blur-sm p-0 md:p-4"
-      onClick={onClose}
+      onClick={handleClose}
     >
       <div
         role="dialog"
@@ -113,7 +145,7 @@ export const WordInspectorSheet: React.FC<WordInspectorSheetProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             aria-label="Pencereyi kapat"
           >

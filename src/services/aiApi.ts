@@ -6,15 +6,21 @@ import type {
   IrabDocument,
   LeveledStory,
   SentenceExercise,
+  TashkeelAnalysisDocument,
   WordTasrifResult,
 } from '../types/arabic';
 import { getCachedAI, setCachedAI } from './cacheDb';
 
-async function postJson<T>(url: string, body: unknown, retries = 1): Promise<T> {
+async function postJson<T>(
+  url: string,
+  body: unknown,
+  retries = 1,
+  timeoutMs = 65000
+): Promise<T> {
   let lastError: Error | null = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 65000);
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(url, {
         method: 'POST',
@@ -183,14 +189,18 @@ export async function generateLeveledStory(level: CEFRLevel, topic: string): Pro
   return data.story;
 }
 
-export async function generateDialogue(topic: string): Promise<DialogueTopic> {
+export async function generateDialogue(
+  topic: string,
+  level: CEFRLevel = 'A2'
+): Promise<DialogueTopic> {
   const cleanTopic = topic.trim() || 'Kütüphane Sohbeti';
-  const key = `dialogue:${cleanTopic.toLowerCase()}`;
+  const key = `dialogue_v2:${level}:${cleanTopic.toLowerCase()}`;
   const cached = await getCachedAI<DialogueTopic>(key);
   if (cached) return cached;
 
   const data = await postJson<{ dialogue: DialogueTopic }>('/api/dialogues/generate', {
     topic: cleanTopic,
+    level,
   });
   if (data.dialogue) {
     await setCachedAI(key, data.dialogue);
@@ -296,4 +306,67 @@ export async function analyzeArabicIrab(text: string): Promise<IrabDocument> {
   inFlightIrabRequests.set(key, requestPromise);
   return requestPromise;
 }
+
+export interface ExtractedArabicFileResult {
+  extractedText: string;
+  titleSuggestionTr: string;
+  notesTr: string;
+}
+
+export async function extractArabicFromFile(
+  base64Data: string,
+  mimeType: string
+): Promise<ExtractedArabicFileResult> {
+  return postJson<ExtractedArabicFileResult>(
+    '/api/tashkeel/extract',
+    { base64Data, mimeType },
+    0,
+    55000
+  );
+}
+
+const inFlightTashkeelRequests = new Map<string, Promise<TashkeelAnalysisDocument>>();
+
+export async function analyzeTashkeelPassage(
+  rawText: string,
+  tokens: Array<{
+    index: number;
+    bare: string;
+    punctuationBefore?: string;
+    punctuationAfter?: string;
+  }>
+): Promise<TashkeelAnalysisDocument> {
+  const clean = rawText.trim();
+  const key = `tashkeel_v1:${tokens.map((t) => t.bare).join('|')}`;
+  const cached = await getCachedAI<TashkeelAnalysisDocument>(key);
+  if (cached && Array.isArray(cached.words) && cached.words.length === tokens.length) {
+    return cached;
+  }
+
+  const existing = inFlightTashkeelRequests.get(key);
+  if (existing) return existing;
+
+  const requestPromise = (async () => {
+    const data = await postJson<{ document: TashkeelAnalysisDocument }>(
+      '/api/tashkeel/analyze',
+      { rawText: clean, tokens },
+      1,
+      80000
+    );
+    if (
+      data.document &&
+      Array.isArray(data.document.words) &&
+      data.document.words.length === tokens.length
+    ) {
+      await setCachedAI(key, data.document);
+    }
+    return data.document;
+  })().finally(() => {
+    inFlightTashkeelRequests.delete(key);
+  });
+
+  inFlightTashkeelRequests.set(key, requestPromise);
+  return requestPromise;
+}
+
 

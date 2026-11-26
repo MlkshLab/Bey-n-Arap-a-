@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   BookOpenText,
@@ -17,6 +17,7 @@ import type {
   CEFRLevel,
   ClassicalBookId,
   ClassicalTrack,
+  DialogueTopic,
   LeveledStory,
   SentenceExercise,
   UserStats,
@@ -27,14 +28,18 @@ import { CLASSICAL_LESSONS } from './data/classicalLessonsData';
 import type { StarterVocabSeed } from './data/starterVocabPacks';
 import {
   createVocabularyCard,
+  deleteCustomDialogueFromCloud,
+  deleteProgressFromCloud,
   deleteVocabularyCard,
   ensureUserProfile,
   loginWithGoogle,
   logoutUser,
+  saveCustomDialogueToCloud,
   saveCustomExerciseToCloud,
   saveCustomStoryToCloud,
   saveProgressToCloud,
   subscribeAuth,
+  subscribeCustomDialogues,
   subscribeCustomExercises,
   subscribeCustomStories,
   subscribeProgress,
@@ -127,12 +132,17 @@ export default function App() {
   const [customStories, setCustomStories] = useState<LeveledStory[]>(() =>
     loadLocalJson('beyan_custom_stories', [])
   );
+  const [customDialogues, setCustomDialogues] = useState<DialogueTopic[]>(() =>
+    loadLocalJson('beyan_custom_dialogues', [])
+  );
   const [customExercises, setCustomExercises] = useState<SentenceExercise[]>(() =>
     loadLocalJson('beyan_custom_exercises', [])
   );
-  const [completedIds, setCompletedIds] = useState<Set<string>>(
-    () => new Set(loadLocalJson<string[]>('beyan_completed_ids', []))
-  );
+  const [completedIds, setCompletedIds] = useState<Set<string>>(() => {
+    const primary = loadLocalJson<string[]>('beyan_completed_ids', []);
+    const legacyDialogues = loadLocalJson<string[]>('beyan_completed_dialogues_v1', []);
+    return new Set([...primary, ...legacyDialogues]);
+  });
   const [progressScores, setProgressScores] = useState<Record<string, number>>(() =>
     loadLocalJson<Record<string, number>>('beyan_progress_scores', {})
   );
@@ -169,8 +179,15 @@ export default function App() {
   const [inspectedToken, setInspectedToken] = useState<ArabicToken | null>(null);
   const [inspectedContext, setInspectedContext] = useState<string>('');
   const [isInspecting, setIsInspecting] = useState(false);
+  const inspectTokenReqRef = useRef(0);
 
   const [isAccountOpen, setIsAccountOpen] = useState(false);
+
+  // Refs to keep latest local settings/stats available inside auth callback without stale closures
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const statsRef = useRef(stats);
+  statsRef.current = stats;
 
   // Sync Tailwind .dark class on <html>
   useEffect(() => {
@@ -242,6 +259,12 @@ export default function App() {
 
   useEffect(() => {
     if (!user) {
+      saveLocalJson('beyan_custom_dialogues', customDialogues);
+    }
+  }, [customDialogues, user]);
+
+  useEffect(() => {
+    if (!user) {
       saveLocalJson('beyan_custom_exercises', customExercises);
     }
   }, [customExercises, user]);
@@ -250,6 +273,7 @@ export default function App() {
   useEffect(() => {
     let unsubVocab: (() => void) | null = null;
     let unsubStories: (() => void) | null = null;
+    let unsubDialogues: (() => void) | null = null;
     let unsubExercises: (() => void) | null = null;
     let unsubProgress: (() => void) | null = null;
 
@@ -259,18 +283,41 @@ export default function App() {
 
       unsubVocab?.();
       unsubStories?.();
+      unsubDialogues?.();
       unsubExercises?.();
       unsubProgress?.();
 
       if (firebaseUser) {
         try {
+          const localSettings = settingsRef.current;
+          const localStats = statsRef.current;
           const remote = await ensureUserProfile(
             firebaseUser,
-            settings,
-            stats
+            localSettings,
+            localStats
           );
           setSettings(remote.settings);
-          setStats(remote.stats);
+
+          const mergedStats: UserStats = {
+            storiesCompleted: Math.max(remote.stats.storiesCompleted, localStats.storiesCompleted),
+            sentencesSolved: Math.max(remote.stats.sentencesSolved, localStats.sentencesSolved),
+            wordsReviewed: Math.max(remote.stats.wordsReviewed, localStats.wordsReviewed),
+            streakDays: Math.max(remote.stats.streakDays, localStats.streakDays),
+            lastActiveDate:
+              localStats.lastActiveDate > remote.stats.lastActiveDate
+                ? localStats.lastActiveDate
+                : remote.stats.lastActiveDate,
+          };
+          setStats(mergedStats);
+          if (
+            mergedStats.storiesCompleted !== remote.stats.storiesCompleted ||
+            mergedStats.sentencesSolved !== remote.stats.sentencesSolved ||
+            mergedStats.wordsReviewed !== remote.stats.wordsReviewed ||
+            mergedStats.streakDays !== remote.stats.streakDays ||
+            mergedStats.lastActiveDate !== remote.stats.lastActiveDate
+          ) {
+            await syncUserStats(firebaseUser.uid, mergedStats);
+          }
 
           // Merge locally saved words into Firestore on sign-in
           const localVocab = loadLocalJson<VocabularyCard[]>('beyan_vocab', []);
@@ -305,6 +352,21 @@ export default function App() {
             saveLocalJson('beyan_custom_stories', failedStories);
           }
 
+          // Merge locally generated dialogues into Firestore on sign-in
+          const localDialogues = loadLocalJson<DialogueTopic[]>('beyan_custom_dialogues', []);
+          const failedDialogues: DialogueTopic[] = [];
+          for (const dialogue of localDialogues) {
+            try {
+              await saveCustomDialogueToCloud(firebaseUser.uid, dialogue);
+            } catch (err) {
+              console.error('Firestore merge dialogue error:', err);
+              failedDialogues.push(dialogue);
+            }
+          }
+          if (localDialogues.length > 0) {
+            saveLocalJson('beyan_custom_dialogues', failedDialogues);
+          }
+
           // Merge locally generated exercises into Firestore on sign-in
           const localExercises = loadLocalJson<SentenceExercise[]>('beyan_custom_exercises', []);
           const failedExercises: SentenceExercise[] = [];
@@ -320,9 +382,14 @@ export default function App() {
             saveLocalJson('beyan_custom_exercises', failedExercises);
           }
 
-          // Merge locally completed IDs into Firestore on sign-in
-          const localCompleted = loadLocalJson<string[]>('beyan_completed_ids', []);
+          // Merge locally completed IDs (including legacy dialogue completions) into Firestore
+          const localCompletedPrimary = loadLocalJson<string[]>('beyan_completed_ids', []);
+          const localLegacyDialogues = loadLocalJson<string[]>('beyan_completed_dialogues_v1', []);
+          const localCompleted = Array.from(
+            new Set([...localCompletedPrimary, ...localLegacyDialogues])
+          );
           const localScores = loadLocalJson<Record<string, number>>('beyan_progress_scores', {});
+          let allLegacySynced = true;
           for (const itemId of localCompleted) {
             const itemType =
               itemId.startsWith('cl-') || itemId.startsWith('kitap_')
@@ -341,7 +408,13 @@ export default function App() {
               );
             } catch (err) {
               console.error('Firestore merge progress error:', err);
+              if (localLegacyDialogues.includes(itemId)) {
+                allLegacySynced = false;
+              }
             }
+          }
+          if (localLegacyDialogues.length > 0 && allLegacySynced) {
+            saveLocalJson('beyan_completed_dialogues_v1', []);
           }
 
           unsubVocab = subscribeVocabulary(firebaseUser.uid, (cards) => {
@@ -349,6 +422,9 @@ export default function App() {
           });
           unsubStories = subscribeCustomStories(firebaseUser.uid, (stories) => {
             setCustomStories(stories);
+          });
+          unsubDialogues = subscribeCustomDialogues(firebaseUser.uid, (dialogues) => {
+            setCustomDialogues(dialogues);
           });
           unsubExercises = subscribeCustomExercises(firebaseUser.uid, (exercises) => {
             setCustomExercises(exercises);
@@ -370,6 +446,7 @@ export default function App() {
       unsubAuth();
       unsubVocab?.();
       unsubStories?.();
+      unsubDialogues?.();
       unsubExercises?.();
       unsubProgress?.();
     };
@@ -390,6 +467,7 @@ export default function App() {
 
   const handleSelectToken = useCallback(
     async (token: ArabicToken, contextSentence: string) => {
+      const reqId = ++inspectTokenReqRef.current;
       setInspectedContext(contextSentence);
       const isPlaceholderToken =
         !token.root ||
@@ -401,6 +479,7 @@ export default function App() {
         !token.phonetic;
 
       if (!isPlaceholderToken) {
+        setIsInspecting(false);
         setInspectedToken(token);
         return;
       }
@@ -411,6 +490,7 @@ export default function App() {
         const targetWord =
           token.attachedPronoun && token.stem ? token.stem : token.surface;
         const enriched = await analyzeArabicWord(targetWord, contextSentence);
+        if (reqId !== inspectTokenReqRef.current) return;
         const mergedMeaning =
           token.meaningTr && token.meaningTr !== 'Kelime tahlili'
             ? token.meaningTr
@@ -423,9 +503,12 @@ export default function App() {
           meaningTr: mergedMeaning,
         });
       } catch {
+        if (reqId !== inspectTokenReqRef.current) return;
         setInspectedToken(token);
       } finally {
-        setIsInspecting(false);
+        if (reqId === inspectTokenReqRef.current) {
+          setIsInspecting(false);
+        }
       }
     },
     []
@@ -607,10 +690,12 @@ export default function App() {
     setCompletedIds(nextIds);
     saveLocalJson('beyan_completed_ids', Array.from(nextIds));
 
+    const streak = computeUpdatedStreak(stats);
     const nextStats: UserStats = {
       ...stats,
       storiesCompleted: stats.storiesCompleted + 1,
-      lastActiveDate: new Date().toISOString().slice(0, 10),
+      streakDays: streak.streakDays,
+      lastActiveDate: streak.lastActiveDate,
     };
     setStats(nextStats);
     if (user) {
@@ -621,6 +706,91 @@ export default function App() {
         console.error('Firestore completeStory sync error:', err);
       }
     }
+  };
+
+  const handleSaveCustomDialogue = async (dialogue: DialogueTopic) => {
+    setCustomDialogues((prev) => [dialogue, ...prev.filter((d) => d.id !== dialogue.id)]);
+    if (user) {
+      try {
+        await saveCustomDialogueToCloud(user.uid, dialogue);
+      } catch (err) {
+        console.error('Firestore saveCustomDialogueToCloud error:', err);
+      }
+    }
+  };
+
+  const handleDeleteCustomDialogue = async (dialogueId: string) => {
+    setCustomDialogues((prev) => prev.filter((d) => d.id !== dialogueId));
+    if (completedIds.has(dialogueId)) {
+      const nextIds = new Set(completedIds);
+      nextIds.delete(dialogueId);
+      setCompletedIds(nextIds);
+      saveLocalJson('beyan_completed_ids', Array.from(nextIds));
+    }
+    if (user) {
+      try {
+        await deleteCustomDialogueFromCloud(user.uid, dialogueId);
+        await deleteProgressFromCloud(user.uid, 'dialogue', dialogueId);
+      } catch (err) {
+        console.error('Firestore deleteCustomDialogue error:', err);
+      }
+    }
+  };
+
+  const handleCompleteDialogue = async (dialogueId: string, score = 100) => {
+    const nextIds = new Set(completedIds);
+    nextIds.add(dialogueId);
+    setCompletedIds(nextIds);
+    saveLocalJson('beyan_completed_ids', Array.from(nextIds));
+
+    const bestScore = Math.max(progressScores[dialogueId] ?? 0, score);
+    setProgressScores((prev) => {
+      const best = Math.max(prev[dialogueId] ?? 0, score);
+      const next = { ...prev, [dialogueId]: best };
+      saveLocalJson('beyan_progress_scores', next);
+      return next;
+    });
+
+    const streak = computeUpdatedStreak(stats);
+    const streakChanged =
+      streak.streakDays !== stats.streakDays || streak.lastActiveDate !== stats.lastActiveDate;
+    const nextStats: UserStats = {
+      ...stats,
+      streakDays: streak.streakDays,
+      lastActiveDate: streak.lastActiveDate,
+    };
+    if (streakChanged) {
+      setStats(nextStats);
+    }
+
+    if (user) {
+      try {
+        await saveProgressToCloud(user.uid, 'dialogue', dialogueId, bestScore);
+        if (streakChanged) {
+          await syncUserStats(user.uid, nextStats);
+        }
+      } catch (err) {
+        console.error('Firestore completeDialogue sync error:', err);
+      }
+    }
+  };
+
+  const handleToggleDialogueComplete = async (dialogueId: string) => {
+    if (completedIds.has(dialogueId)) {
+      const nextIds = new Set(completedIds);
+      nextIds.delete(dialogueId);
+      setCompletedIds(nextIds);
+      saveLocalJson('beyan_completed_ids', Array.from(nextIds));
+      if (user) {
+        try {
+          await deleteProgressFromCloud(user.uid, 'dialogue', dialogueId);
+        } catch (err) {
+          console.error('Firestore deleteDialogueProgress error:', err);
+        }
+      }
+      return;
+    }
+    await handleCompleteDialogue(dialogueId, 100);
   };
 
   const handleSaveCustomExercises = async (exercises: SentenceExercise[]) => {
@@ -651,18 +821,22 @@ export default function App() {
     setCompletedIds(nextIds);
     saveLocalJson('beyan_completed_ids', Array.from(nextIds));
 
+    const streak = computeUpdatedStreak(stats);
+    const streakChanged =
+      streak.streakDays !== stats.streakDays || streak.lastActiveDate !== stats.lastActiveDate;
     const nextStats: UserStats = {
       ...stats,
       sentencesSolved: alreadySolved ? stats.sentencesSolved : stats.sentencesSolved + 1,
-      lastActiveDate: new Date().toISOString().slice(0, 10),
+      streakDays: streak.streakDays,
+      lastActiveDate: streak.lastActiveDate,
     };
-    if (!alreadySolved) {
+    if (!alreadySolved || streakChanged) {
       setStats(nextStats);
     }
     if (user) {
       try {
         await saveProgressToCloud(user.uid, 'sentence', exerciseId, 100);
-        if (!alreadySolved) {
+        if (!alreadySolved || streakChanged) {
           await syncUserStats(user.uid, nextStats);
         }
       } catch (err) {
@@ -685,9 +859,24 @@ export default function App() {
       return next;
     });
 
+    const streak = computeUpdatedStreak(stats);
+    const streakChanged =
+      streak.streakDays !== stats.streakDays || streak.lastActiveDate !== stats.lastActiveDate;
+    const nextStats: UserStats = {
+      ...stats,
+      streakDays: streak.streakDays,
+      lastActiveDate: streak.lastActiveDate,
+    };
+    if (streakChanged) {
+      setStats(nextStats);
+    }
+
     if (user) {
       try {
         await saveProgressToCloud(user.uid, 'lesson', lessonId, bestScore);
+        if (streakChanged) {
+          await syncUserStats(user.uid, nextStats);
+        }
       } catch (err) {
         console.error('Firestore completeLesson sync error:', err);
       }
@@ -820,9 +1009,15 @@ export default function App() {
         {activeModule === 'dialogues' && (
           <DialoguesModule
             settings={settings}
+            customDialogues={customDialogues}
+            completedDialogueIds={completedIds}
             selectedTokenId={inspectedToken?.id ?? null}
             onUpdateSettings={handleUpdateSettings}
             onSelectToken={handleSelectToken}
+            onSaveCustomDialogue={handleSaveCustomDialogue}
+            onDeleteCustomDialogue={handleDeleteCustomDialogue}
+            onCompleteDialogue={handleCompleteDialogue}
+            onToggleDialogueComplete={handleToggleDialogueComplete}
           />
         )}
 
@@ -911,6 +1106,7 @@ export default function App() {
         isSaved={isTokenSaved(inspectedToken)}
         settings={settings}
         onClose={() => {
+          inspectTokenReqRef.current += 1;
           setInspectedToken(null);
           setIsInspecting(false);
         }}

@@ -187,6 +187,30 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
   throw lastErr;
 }
 
+function safeParseJson<T>(raw: string | undefined, fallback: T): T {
+  if (!raw || typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(unfenced) as T;
+  } catch {
+    const firstObj = unfenced.indexOf('{');
+    const lastObj = unfenced.lastIndexOf('}');
+    if (firstObj >= 0 && lastObj > firstObj) {
+      try {
+        return JSON.parse(unfenced.slice(firstObj, lastObj + 1)) as T;
+      } catch {
+        return fallback;
+      }
+    }
+    return fallback;
+  }
+}
+
 function sendApiError(res: express.Response, err: unknown) {
   const message = err instanceof Error ? err.message : String(err);
   console.error('[API Error]', message);
@@ -207,6 +231,134 @@ function sendApiError(res: express.Response, err: unknown) {
 
 async function startServer() {
   const app = express();
+
+  const ALLOWED_OCR_MIMES = new Set([
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+    'application/pdf',
+  ]);
+  const MAX_OCR_BYTES = 5 * 1024 * 1024;
+
+  // Multimodal Arabic text extraction (image / PDF -> clean Arabic text) with route-scoped payload limit
+  app.post('/api/tashkeel/extract', express.json({ limit: '8mb' }), async (req, res) => {
+    try {
+      const mimeType = String(req.body?.mimeType || '').trim().toLowerCase();
+      const rawData = typeof req.body?.base64Data === 'string' ? req.body.base64Data.trim() : '';
+
+      if (!ALLOWED_OCR_MIMES.has(mimeType)) {
+        return res.status(400).json({
+          error: 'Desteklenmeyen dosya türü. Lütfen JPG, PNG, WebP veya PDF yükleyin.',
+        });
+      }
+      if (!rawData) {
+        return res.status(400).json({ error: 'Dosya içeriği boş.' });
+      }
+
+      const cleanBase64 = rawData.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+      if (!/^[A-Za-z0-9+/=]+$/.test(cleanBase64)) {
+        return res.status(400).json({ error: 'Geçersiz dosya verisi.' });
+      }
+      const byteLength = Buffer.from(cleanBase64, 'base64').length;
+      if (byteLength === 0 || byteLength > MAX_OCR_BYTES) {
+        return res.status(413).json({
+          error: 'Dosya boyutu en fazla 5 MB olabilir.',
+        });
+      }
+
+      const cacheKey = getCacheKey('tashkeel_ocr_v1', {
+        mimeType,
+        hash: crypto.createHash('sha256').update(cleanBase64).digest('hex'),
+      });
+      const cached = getCached<{
+        extractedText: string;
+        titleSuggestionTr: string;
+        notesTr: string;
+      }>(cacheKey);
+      if (cached) {
+        return res.json({ ...cached, cached: true });
+      }
+
+      const ai = getGenAIClient();
+      const ocrPrompt = `Bu görseldeki veya belgedeki ARAPÇA metni harfiyen ve hatasız şekilde dijital metne aktar.
+Kurallar:
+- Yalnızca ana Arapça metni çıkar; sayfa numaralarını (ör. 271), süsleme yıldızlarını (* * * * *), üst/alt bilgi başlıklarını çıkarıp at.
+- Harfleri, hemzeleri (أ إ آ ء) ve noktalama işaretlerini (، ؛ . ؟) aslına tam sadık koru.
+- Görselde hareke yoksa kendin yeni hareke EKLEME; görselde ne yazıyorsa aynen aktar.
+- Metin için kısa ve anlamlı bir Türkçe başlık önerisi (titleSuggestionTr) yaz.
+- Görselde Arapça metin yoksa extractedText alanını boş bırak ve notesTr alanında Türkçe açıkla.`;
+
+      const response = await withTimeout(
+        withRetry(
+          () =>
+            ai.models.generateContent({
+              model: 'gemini-4-hydrogen',
+              contents: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType,
+                      data: cleanBase64,
+                    },
+                  },
+                  { text: ocrPrompt },
+                ],
+              },
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    extractedText: {
+                      type: Type.STRING,
+                      description: 'Belgeden çıkarılan temiz Arapça metin',
+                    },
+                    titleSuggestionTr: {
+                      type: Type.STRING,
+                      description: 'Metnin içeriğine uygun kısa Türkçe başlık',
+                    },
+                    notesTr: {
+                      type: Type.STRING,
+                      description: 'Kısa çıkarım notu (Türkçe)',
+                    },
+                  },
+                  required: ['extractedText', 'titleSuggestionTr', 'notesTr'],
+                },
+              },
+            }),
+          1
+        ),
+        45000
+      );
+
+      const parsed = safeParseJson<{
+        extractedText?: string;
+        titleSuggestionTr?: string;
+        notesTr?: string;
+      }>(response.text, {});
+
+      const extractedText = String(parsed.extractedText || '').trim();
+      if (!extractedText) {
+        return res.status(422).json({
+          error:
+            String(parsed.notesTr || '').trim() ||
+            'Görselde okunabilir Arapça metin bulunamadı. Daha net bir görsel deneyin.',
+        });
+      }
+
+      const payload = {
+        extractedText: extractedText.slice(0, 2500),
+        titleSuggestionTr: String(parsed.titleSuggestionTr || '').trim() || 'Yüklenen Arapça Metin',
+        notesTr: String(parsed.notesTr || '').trim(),
+      };
+      setCached(cacheKey, payload);
+      return res.json({ ...payload, cached: false });
+    } catch (err) {
+      return sendApiError(res, err);
+    }
+  });
+
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -280,7 +432,7 @@ Metin:\n\n${text}`,
         })
       );
 
-      const stage1Data = JSON.parse((stage1Response.text ?? '{"sentences":[]}').trim()) as {
+      const stage1Data = safeParseJson<{
         sentences?: Array<{
           id?: string;
           arabic?: string;
@@ -288,7 +440,7 @@ Metin:\n\n${text}`,
           grammarFocus?: string;
           tokens?: Array<Record<string, unknown>>;
         }>;
-      };
+      }>(stage1Response.text, { sentences: [] });
 
       // STAGE 2: Surgical Cross-Verification & Patching with gemini-4-hydrogen
       try {
@@ -364,7 +516,7 @@ Yukarıdaki taslak analizi Emsile, Binâ, Maksûd, İzzî ve Kamus ölçütleriy
           25000
         );
 
-        const auditPatch = JSON.parse((stage2Response.text ?? '{}').trim()) as {
+        const auditPatch = safeParseJson<{
           isAccurate?: boolean;
           sentencePatches?: Array<{
             sentenceIndex: number;
@@ -373,7 +525,7 @@ Yukarıdaki taslak analizi Emsile, Binâ, Maksûd, İzzî ve Kamus ölçütleriy
             grammarFocus?: string;
             tokenPatches?: Array<Record<string, unknown> & { tokenIndex: number }>;
           }>;
-        };
+        }>(stage2Response.text, {});
 
         if (Array.isArray(auditPatch.sentencePatches) && Array.isArray(stage1Data.sentences)) {
           for (const sp of auditPatch.sentencePatches) {
@@ -455,12 +607,7 @@ Yukarıdaki taslak analizi Emsile, Binâ, Maksûd, İzzî ve Kamus ölçütleriy
         })
       );
 
-      let stage1Token: Record<string, unknown> = {};
-      try {
-        stage1Token = JSON.parse((stage1Response.text ?? '{}').trim()) as Record<string, unknown>;
-      } catch {
-        stage1Token = {};
-      }
+      const stage1Token = safeParseJson<Record<string, unknown>>(stage1Response.text, {});
 
       // Stage 2: Surgical Cross-Verification & Patching with gemini-4-hydrogen (30s cap)
       let verifiedRaw: Record<string, unknown> = { ...stage1Token };
@@ -515,7 +662,7 @@ Taslağı Emsile, Binâ, Maksûd ve Kamus ölçütleriyle denetle. Tüm alanlar 
           35000
         );
 
-        const parsedStage2 = JSON.parse((stage2Response.text ?? '{}').trim()) as Record<string, unknown>;
+        const parsedStage2 = safeParseJson<Record<string, unknown>>(stage2Response.text, {});
         if (parsedStage2 && typeof parsedStage2 === 'object' && typeof parsedStage2.isAccurate === 'boolean') {
           stage2Verified = true;
           const { isAccurate: _ignored, ...patchFields } = parsedStage2;
@@ -687,7 +834,7 @@ DİKKAT:
         })
       );
 
-      const stage1Tasrif = JSON.parse((stage1Response.text ?? '{}').trim()) as {
+      const stage1Tasrif = safeParseJson<{
         word?: string;
         root?: string;
         babNameTr?: string;
@@ -697,7 +844,7 @@ DİKKAT:
         muhtelife?: Array<Record<string, unknown>>;
         derivatives?: Array<Record<string, unknown>>;
         alternativeReadings?: Array<Record<string, unknown>>;
-      };
+      }>(stage1Response.text, {});
 
       // STAGE 2: Surgical Cross-Verification & Patching with gemini-4-hydrogen (25s cap)
       try {
@@ -768,14 +915,14 @@ Taslağı satır satır kontrol et. Her satır doğruysa isAccurate: true ve bo�
           25000
         );
 
-        const patch = JSON.parse((stage2Response.text ?? '{}').trim()) as {
+        const patch = safeParseJson<{
           isAccurate?: boolean;
           babNameTr?: string;
           aksamTr?: string;
           summaryNoteTr?: string;
           muttaridePatches?: Array<Record<string, unknown> & { index: number }>;
           muhtelifePatches?: Array<Record<string, unknown> & { order: number }>;
-        };
+        }>(stage2Response.text, {});
 
         if (patch.babNameTr) stage1Tasrif.babNameTr = patch.babNameTr;
         if (patch.aksamTr) stage1Tasrif.aksamTr = patch.aksamTr;
@@ -862,7 +1009,7 @@ Taslağı satır satır kontrol et. Her satır doğruysa isAccurate: true ve bo�
         })
       );
 
-      const rawStory = JSON.parse((response.text ?? '{}').trim()) as {
+      const rawStory = safeParseJson<{
         sentences?: Array<{
           id?: string;
           arabic?: string;
@@ -871,7 +1018,7 @@ Taslağı satır satır kontrol et. Her satır doğruysa isAccurate: true ve bo�
           tokens?: Array<Record<string, unknown>>;
         }>;
         [key: string]: unknown;
-      };
+      }>(response.text, {});
       const normalizedSentences = (rawStory.sentences || []).map((s, sIdx) => ({
         id: s.id || `st_s_${sIdx + 1}`,
         arabic: s.arabic || '',
@@ -902,7 +1049,9 @@ Taslağı satır satır kontrol et. Her satır doğruysa isAccurate: true ve bo�
   app.post('/api/dialogues/generate', async (req, res) => {
     try {
       const topic = String(req.body?.topic || 'Kütüphanede Sohbet').trim().slice(0, 80);
-      const cacheKey = getCacheKey('dialogue', { topic });
+      const rawLevel = String(req.body?.level || 'A2').toUpperCase();
+      const level = ['A1', 'A2', 'B1', 'B2'].includes(rawLevel) ? rawLevel : 'A2';
+      const cacheKey = getCacheKey('dialogue_v2', { topic, level });
       const cached = getCached<unknown>(cacheKey);
       if (cached) {
         return res.json({ dialogue: cached, cached: true });
@@ -912,9 +1061,17 @@ Taslağı satır satır kontrol et. Her satır doğruysa isAccurate: true ve bo�
       const response = await withRetry(() =>
         ai.models.generateContent({
           model: 'gemini-3.1-flash-lite',
-          contents: `Konu: "${topic}". Bu konuda iki kişi arasında geçen 4 satırlık doğal, tam harekeli Fasîh Arapça diyalog oluştur. Her satır için konuşmacı adı, Türkçe çeviri ve kelime kelime Sarf & Nahiv ayrıştırması ekle.`,
+          contents: `Konu: "${topic}" | Seviye: ${level}.
+Bu konuda iki kişi arasında geçen 6 satırlık doğal, akıcı, tam harekeli Fasîh Arapça diyalog oluştur (giriş/selamlaşma → soru-cevap gelişme → nazik kapanış).
+Her satır için:
+- konuşmacı adı (Arapça ve Türkçe, iki konuşmacı sırayla konuşsun),
+- tam harekeli Arapça cümle,
+- doğal Türkçe çeviri,
+- kelime kelime Sarf & Nahiv ayrıştırması (tokens).
+Ayrıca bu diyalogdan günlük hayatta tekrar kullanılabilecek 3-4 adet önemli konuşma kalıbını (keyExpressions) ekle.`,
           config: {
-            systemInstruction: 'Türkçe konuşanlara Fasîh Arapça günlük konuşma öğreten uzman bir eğitimcisin.',
+            systemInstruction:
+              'Türkçe konuşanlara Fasîh Arapça günlük konuşma öğreten uzman bir eğitimcisin. Seviyeye (A1-B2) uygun, doğal ve tam harekeli diyaloglar üretirsin.',
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
@@ -923,6 +1080,17 @@ Taslağı satır satır kontrol et. Her satır doğruysa isAccurate: true ve bo�
                 title: { type: Type.STRING },
                 titleAr: { type: Type.STRING },
                 subtitle: { type: Type.STRING },
+                keyExpressions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      arabic: { type: Type.STRING, description: 'Tam harekeli önemli konuşma kalıbı' },
+                      meaningTr: { type: Type.STRING, description: 'Türkçe karşılığı' },
+                    },
+                    required: ['arabic', 'meaningTr'],
+                  },
+                },
                 lines: {
                   type: Type.ARRAY,
                   items: {
@@ -942,13 +1110,18 @@ Taslağı satır satır kontrol et. Her satır doğruysa isAccurate: true ve bo�
                   },
                 },
               },
-              required: ['category', 'title', 'titleAr', 'subtitle', 'lines'],
+              required: ['category', 'title', 'titleAr', 'subtitle', 'keyExpressions', 'lines'],
             },
           },
         })
       );
 
-      const rawDialogue = JSON.parse((response.text ?? '{}').trim()) as {
+      const rawDialogue = safeParseJson<{
+        category?: string;
+        title?: string;
+        titleAr?: string;
+        subtitle?: string;
+        keyExpressions?: Array<{ arabic?: string; meaningTr?: string }>;
         lines?: Array<{
           id?: string;
           speaker?: string;
@@ -957,11 +1130,13 @@ Taslağı satır satır kontrol et. Her satır doğruysa isAccurate: true ve bo�
           translationTr?: string;
           tokens?: Array<Record<string, unknown>>;
         }>;
-        [key: string]: unknown;
-      };
+      }>(response.text, {});
       const normalizedLines = (rawDialogue.lines || []).map((line, lIdx) => ({
-        ...line,
-        id: line.id || `dl_${lIdx + 1}`,
+        id: String(line.id || `dl_${lIdx + 1}`),
+        speaker: String(line.speaker || (lIdx % 2 === 0 ? 'المُتَحَدِّثُ الأَوَّلُ' : 'المُتَحَدِّثُ الثَّانِي')),
+        speakerTr: String(line.speakerTr || (lIdx % 2 === 0 ? '1. Konuşmacı' : '2. Konuşmacı')),
+        arabic: String(line.arabic || ''),
+        translationTr: String(line.translationTr || ''),
         tokens: (line.tokens || []).map((tk, tIdx) =>
           auditAndNormalizeToken(
             { ...tk, id: String(tk.id || `dlg_${lIdx + 1}_${tIdx + 1}`) },
@@ -969,10 +1144,24 @@ Taslağı satır satır kontrol et. Her satır doğruysa isAccurate: true ve bo�
           )
         ),
       }));
+      const normalizedExpressions = Array.isArray(rawDialogue.keyExpressions)
+        ? rawDialogue.keyExpressions
+            .filter((e) => e && e.arabic && e.meaningTr)
+            .slice(0, 6)
+            .map((e) => ({
+              arabic: String(e.arabic).trim(),
+              meaningTr: String(e.meaningTr).trim(),
+            }))
+        : [];
       const dialogue = {
         id: `dlg-custom-${Date.now().toString(36)}`,
         isCustom: true,
-        ...rawDialogue,
+        level,
+        category: String(rawDialogue.category || 'Özel').trim() || 'Özel',
+        title: String(rawDialogue.title || topic).trim() || topic,
+        titleAr: String(rawDialogue.titleAr || 'حِوَارٌ عَرَبِيٌّ').trim() || 'حِوَارٌ عَرَبِيٌّ',
+        subtitle: String(rawDialogue.subtitle || `${topic} üzerine günlük konuşma`).trim(),
+        keyExpressions: normalizedExpressions,
         lines: normalizedLines,
       };
       setCached(cacheKey, dialogue);
@@ -1039,7 +1228,7 @@ Taslağı satır satır kontrol et. Her satır doğruysa isAccurate: true ve bo�
         })
       );
 
-      const parsed = JSON.parse((response.text ?? '{"exercises":[]}').trim()) as {
+      const parsed = safeParseJson<{
         exercises?: Array<{
           id?: string;
           level?: string;
@@ -1049,7 +1238,7 @@ Taslağı satır satır kontrol et. Her satır doğruysa isAccurate: true ve bo�
           grammarHintTr?: string;
           words?: Array<{ id?: string; text?: string; pos?: string; phonetic?: string }>;
         }>;
-      };
+      }>(response.text, { exercises: [] });
 
       const sanitizedExercises = (parsed.exercises || []).map((ex, exIdx) => {
         const cleanCorrect = String(ex.correctArabic || '')
@@ -1133,10 +1322,10 @@ Taslağı satır satır kontrol et. Her satır doğruysa isAccurate: true ve bo�
         })
       );
 
-      const raw = JSON.parse((response.text ?? '{}').trim()) as {
+      const raw = safeParseJson<{
         tokens?: Array<Record<string, unknown>>;
         [key: string]: unknown;
-      };
+      }>(response.text, {});
       const drillId = `cl_drill_${lessonId}_${Date.now().toString(36)}`;
       const example = {
         id: drillId,
@@ -1215,7 +1404,11 @@ Taslağı satır satır kontrol et. Her satır doğruysa isAccurate: true ve bo�
         })
       );
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const parsed = safeParseJson<Record<string, unknown>>(response.text, {
+        kirikMana: '',
+        detailedExplanation: '',
+        examples: [],
+      });
       setCached(cacheKey, parsed);
       return res.json({ response: parsed, cached: false });
     } catch (err) {
@@ -1477,11 +1670,11 @@ Metin:\n\n${text}`,
         })
       );
 
-      const stage1Data = JSON.parse((stage1Response.text ?? '{"sentences":[]}').trim()) as {
+      const stage1Data = safeParseJson<{
         titleTr?: string;
         translationTr?: string;
         sentences?: Array<Record<string, unknown>>;
-      };
+      }>(stage1Response.text, { sentences: [] });
 
       // STAGE 2: Surgical Nahiv & Âmil–Ma‘mûl Cross-Verification with gemini-4-hydrogen
       try {
@@ -1562,7 +1755,7 @@ Yukarıdaki taslağı klasik Nahiv kaidelerine göre titizlikle denetle. SADECE 
           28000
         );
 
-        const auditPatch = JSON.parse((stage2Response.text ?? '{}').trim()) as {
+        const auditPatch = safeParseJson<{
           isAccurate?: boolean;
           titleTr?: string;
           translationTr?: string;
@@ -1575,7 +1768,7 @@ Yukarıdaki taslağı klasik Nahiv kaidelerine göre titizlikle denetle. SADECE 
             nahivNoteTr?: string;
             wordPatches?: Array<Record<string, unknown> & { wordIndex: number }>;
           }>;
-        };
+        }>(stage2Response.text, {});
 
         if (auditPatch.titleTr) stage1Data.titleTr = auditPatch.titleTr;
         if (auditPatch.translationTr) stage1Data.translationTr = auditPatch.translationTr;
@@ -1626,6 +1819,217 @@ Yukarıdaki taslağı klasik Nahiv kaidelerine göre titizlikle denetle. SADECE 
           String(stage1Data.translationTr || '').trim() ||
           normalizedSentences.map((s) => String(s.translationTr || '')).filter(Boolean).join(' '),
         sentences: normalizedSentences,
+      };
+
+      const responsePayload = { document };
+      setCached(cacheKey, responsePayload);
+      return res.json({ ...responsePayload, cached: false });
+    } catch (err) {
+      return sendApiError(res, err);
+    }
+  });
+
+  // 10. Canonical Arabic Tashkeel (Vocalization) & Word-by-Word Sarf/Irab Explanation
+  app.post('/api/tashkeel/analyze', async (req, res) => {
+    try {
+      const rawText = String(req.body?.rawText || '').trim();
+      const rawTokens: unknown[] = Array.isArray(req.body?.tokens) ? req.body.tokens : [];
+
+      if (!rawText || rawText.length > 2500) {
+        return res.status(400).json({
+          error: 'Lütfen 1 ile 2500 karakter arasında Arapça bir metin girin.',
+        });
+      }
+      if (rawTokens.length === 0 || rawTokens.length > 220) {
+        return res.status(400).json({
+          error: 'Metin en az 1, en fazla 220 Arapça kelime içermelidir.',
+        });
+      }
+
+      interface SanitizedTashkeelToken {
+        index: number;
+        bare: string;
+        punctuationBefore: string;
+        punctuationAfter: string;
+      }
+
+      const sanitizedTokens: SanitizedTashkeelToken[] = rawTokens.map(
+        (rawItem: unknown, idx: number) => {
+          const t = (rawItem && typeof rawItem === 'object' ? rawItem : {}) as Record<string, unknown>;
+          return {
+            index: idx,
+            bare: String(t.bare || '').trim().slice(0, 60),
+            punctuationBefore: String(t.punctuationBefore || '').slice(0, 8),
+            punctuationAfter: String(t.punctuationAfter || '').slice(0, 8),
+          };
+        }
+      );
+
+      if (sanitizedTokens.some((t) => !t.bare)) {
+        return res.status(400).json({ error: 'Geçersiz kelime listesi.' });
+      }
+
+      const cacheKey = getCacheKey('tashkeel_analyze_v1', {
+        words: sanitizedTokens.map((t) => t.bare),
+      });
+      const cached = getCached<{ document: unknown }>(cacheKey);
+      if (cached) {
+        return res.json({ ...cached, cached: true });
+      }
+
+      const ai = getGenAIClient();
+      const numberedWordList = sanitizedTokens
+        .map((t) => `${t.index}: ${t.bare}`)
+        .join('\n');
+
+      const prompt = `Sen klasik Arap dili (Sarf, Nahiv, İ‘râb ve Harekeleme) alanında otorite bir müderrissin.
+Aşağıdaki harekesiz (veya kısmen harekeli) Fasîh Arapça metni BAĞLAMINA GÖRE eksiksiz ve tam doğru şekilde harekele; her bir kelime için neden o harekeyi aldığını (hem iç sarf harekesi hem de son i‘râb harekesi bakımından) anlaşılır Türkçe ile açıkla.
+
+Metin:
+${rawText}
+
+Kelime Dizini (DİKKAT: Çıktıdaki "words" dizisi TAM OLARAK bu ${sanitizedTokens.length} kelimeyle aynı sırada ve aynı "index" numaralarıyla birebir eşleşmelidir; hiçbir kelimeyi bölme, birleştirme veya atlama!):
+${numberedWordList}
+
+Kesin Kurallar:
+1. Her kelimenin "correctVocalized" alanı, o kelimenin harf iskeletini değiştirmeden TÜM iç harekelerini (fetha, kesre, damme, sükûn, şedde) ve son i‘râb harekesini (veya tenvînini) tam ve fasîh şekilde içermelidir.
+   - Örnekler: "رَجُلًا" (mansûb), "قَطُّ" (damme + şedde üzere mebnî), "تُحِسُّ" (İf‘âl bâbı muzârî), "أَحْدَثَتْ" (İf‘âl mâzî), "فَاضِلَةً" (sıfat mansûb), "مُخَالِفَيْنِ" (tesniye hâl mansûb), "التَّهَمُّمَ" (Tefa‘‘ul masdarı mansûb).
+2. Eğer klasik Arapçada aynı bağlamda birden fazla sahih okunuş varsa (ör. غُنْيَةٍ / غِنْيَةٍ), en yaygınını "correctVocalized" alanına, diğer sahih okunuşu "alternativeVocalized" alanına yaz; yoksa boş bırak.
+3. "irabRoleTr": Kelimenin cümledeki nahiv ögesini ve i‘râb hâlini kısa ve net belirt (ör: "İnne'nin ismi · Mansûb", "Mef‘ûlün bih · Mansûb", "Muzâfün ileyh · Mecrûr", "Fi‘l-i Mâzî · Fetha üzere mebnî").
+4. "sarfNoteTr": Kök (Arapça harflerle), bâb veya vezin bilgisi (ör: "ح-س-س · İf‘âl bâbı muzârî", "فَاعِلَة · İsm-i Fâil").
+5. "explanationTr": Öğrencinin o kelimeyi neden tam olarak o şekilde harekelemesi gerektiğini (âmil, i‘râb alâmeti ve sarf kalıbını birleştirerek) 1-2 açık Türkçe cümleyle izah et.
+6. "vocalizedText": Tüm metnin noktalama işaretleriyle birlikte eksiksiz tam harekeli hâli.
+7. "translationTr": Metnin akıcı ve aslına sadık Türkçe tercümesi.
+8. "grammarSummaryTr": Metinde harekeleme açısından dikkat edilmesi gereken 2-3 temel Sarf/Nahiv noktasının kısa Türkçe özeti.`;
+
+      const response = await withTimeout(
+        withRetry(
+          () =>
+            ai.models.generateContent({
+              model: 'gemini-4-hydrogen',
+              contents: prompt,
+              config: {
+                thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    titleTr: { type: Type.STRING },
+                    sourceNoteTr: { type: Type.STRING },
+                    vocalizedText: { type: Type.STRING },
+                    translationTr: { type: Type.STRING },
+                    grammarSummaryTr: { type: Type.STRING },
+                    words: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          index: { type: Type.INTEGER },
+                          correctVocalized: { type: Type.STRING },
+                          alternativeVocalized: { type: Type.STRING },
+                          pos: { type: Type.STRING, enum: ['isim', 'fiil', 'harf'] },
+                          root: { type: Type.STRING },
+                          pattern: { type: Type.STRING },
+                          meaningTr: { type: Type.STRING },
+                          irabRoleTr: { type: Type.STRING },
+                          sarfNoteTr: { type: Type.STRING },
+                          explanationTr: { type: Type.STRING },
+                        },
+                        required: [
+                          'index',
+                          'correctVocalized',
+                          'pos',
+                          'meaningTr',
+                          'irabRoleTr',
+                          'sarfNoteTr',
+                          'explanationTr',
+                        ],
+                      },
+                    },
+                  },
+                  required: [
+                    'titleTr',
+                    'vocalizedText',
+                    'translationTr',
+                    'grammarSummaryTr',
+                    'words',
+                  ],
+                },
+              },
+            }),
+          1
+        ),
+        60000
+      );
+
+      const parsed = safeParseJson<{
+        titleTr?: string;
+        sourceNoteTr?: string;
+        vocalizedText?: string;
+        translationTr?: string;
+        grammarSummaryTr?: string;
+        words?: Array<{
+          index?: number;
+          correctVocalized?: string;
+          alternativeVocalized?: string;
+          pos?: 'isim' | 'fiil' | 'harf';
+          root?: string;
+          pattern?: string;
+          meaningTr?: string;
+          irabRoleTr?: string;
+          sarfNoteTr?: string;
+          explanationTr?: string;
+        }>;
+      }>(response.text, {});
+
+      const returnedWords = Array.isArray(parsed.words) ? parsed.words : [];
+      const byIndex = new Map<number, (typeof returnedWords)[number]>();
+      returnedWords.forEach((w, arrIdx) => {
+        const key = typeof w.index === 'number' ? w.index : arrIdx;
+        if (!byIndex.has(key)) {
+          byIndex.set(key, w);
+        }
+      });
+
+      const alignedWords = sanitizedTokens.map((tok, idx) => {
+        const matched = byIndex.get(idx) || returnedWords[idx];
+        const pos =
+          matched?.pos === 'fiil' || matched?.pos === 'harf' || matched?.pos === 'isim'
+            ? matched.pos
+            : 'isim';
+        return {
+          index: idx,
+          bare: tok.bare,
+          correctVocalized: String(matched?.correctVocalized || tok.bare).trim(),
+          alternativeVocalized: String(matched?.alternativeVocalized || '').trim() || undefined,
+          punctuationBefore: tok.punctuationBefore,
+          punctuationAfter: tok.punctuationAfter,
+          pos,
+          root: String(matched?.root || '').trim() || undefined,
+          pattern: String(matched?.pattern || '').trim() || undefined,
+          meaningTr: String(matched?.meaningTr || '').trim() || 'Anlamı',
+          irabRoleTr: String(matched?.irabRoleTr || '').trim() || 'Bağlam içi öge',
+          sarfNoteTr: String(matched?.sarfNoteTr || '').trim() || '-',
+          explanationTr:
+            String(matched?.explanationTr || '').trim() ||
+            'Cümledeki konumuna ve sarf kalıbına göre bu harekeyi alır.',
+        };
+      });
+
+      const rebuiltVocalized = alignedWords
+        .map((w) => `${w.punctuationBefore || ''}${w.correctVocalized}${w.punctuationAfter || ''}`)
+        .join(' ');
+
+      const document = {
+        id: `tashkeel_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        titleTr: String(parsed.titleTr || '').trim() || 'Harekeleme Çalışması',
+        sourceNoteTr: String(parsed.sourceNoteTr || '').trim() || undefined,
+        rawBareText: rawText,
+        vocalizedText: String(parsed.vocalizedText || '').trim() || rebuiltVocalized,
+        translationTr: String(parsed.translationTr || '').trim() || '',
+        grammarSummaryTr: String(parsed.grammarSummaryTr || '').trim() || '',
+        words: alignedWords,
+        createdAt: Date.now(),
       };
 
       const responsePayload = { document };

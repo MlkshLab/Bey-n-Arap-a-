@@ -277,6 +277,72 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "CustomDialogue": {
+      "title": "CustomDialogue",
+      "description": "User-generated Fasih Arabic dialogues synced across devices.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "level": {
+          "type": "string",
+          "enum": ["A1", "A2", "B1", "B2"]
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "titleAr": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "keyExpressions": {
+          "type": "array",
+          "maxLength": 10
+        },
+        "lines": {
+          "type": "array",
+          "maxLength": 30
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "category",
+        "level",
+        "title",
+        "titleAr",
+        "subtitle",
+        "keyExpressions",
+        "lines",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -299,6 +365,10 @@
     "/users/{userId}/customExercises/{exerciseId}": {
       "schema": { "$ref": "#/entities/CustomExercise" },
       "description": "User's AI-generated sentence building exercises."
+    },
+    "/users/{userId}/customDialogues/{dialogueId}": {
+      "schema": { "$ref": "#/entities/CustomDialogue" },
+      "description": "User's AI-generated Arabic dialogues."
     }
   }
 }

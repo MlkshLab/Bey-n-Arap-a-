@@ -126,6 +126,29 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidCustomDialogue(data, userId, dialogueId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'category', 'level', 'title', 'titleAr', 'subtitle',
+          'keyExpressions', 'lines', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'category', 'level', 'title', 'titleAr', 'subtitle',
+          'keyExpressions', 'lines', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id) && data.id == dialogueId
+        && isValidId(data.ownerId) && data.ownerId == request.auth.uid && data.ownerId == userId
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 80
+        && data.level in ['A1', 'A2', 'B1', 'B2']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.titleAr is string && data.titleAr.size() >= 1 && data.titleAr.size() <= 200
+        && data.subtitle is string && data.subtitle.size() <= 300
+        && data.keyExpressions is list && data.keyExpressions.size() <= 10
+        && (data.keyExpressions.size() == 0 || data.keyExpressions[0] is map)
+        && data.lines is list && data.lines.size() >= 1 && data.lines.size() <= 30 && data.lines[0] is map
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // User Profiles (Strict Owner Only - no public list)
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
@@ -219,6 +242,20 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/users/$(userId));
         allow update: if false;
         allow delete: if isValidId(userId) && isValidId(exerciseId) && isOwner(userId);
+      }
+
+      // Custom AI-Generated Dialogues Subcollection
+      match /customDialogues/{dialogueId} {
+        allow get: if isValidId(userId) && isValidId(dialogueId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(dialogueId)
+          && isOwner(userId)
+          && isValidCustomDialogue(incoming(), userId, dialogueId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(dialogueId) && isOwner(userId);
       }
     }
   }

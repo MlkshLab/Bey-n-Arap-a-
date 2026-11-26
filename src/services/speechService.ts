@@ -2,7 +2,9 @@ import { getCachedAudio, setCachedAudio } from './cacheDb';
 
 let activeAudio: HTMLAudioElement | null = null;
 let activeObjectUrl: string | null = null;
+let activeTtsAbort: AbortController | null = null;
 let sequenceCancelled = false;
+let playbackEpoch = 0;
 
 // Pre-warm browser voices on load so mobile Chrome / Safari populate Arabic voices
 if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -17,7 +19,12 @@ if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
 }
 
 export function stopSpeech(): void {
+  playbackEpoch += 1;
   sequenceCancelled = true;
+  if (activeTtsAbort) {
+    activeTtsAbort.abort();
+    activeTtsAbort = null;
+  }
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
       window.speechSynthesis.cancel();
@@ -118,21 +125,40 @@ function base64ToWavObjectUrl(base64: string): string {
   return URL.createObjectURL(blob);
 }
 
-async function speakViaStudioTTS(text: string, rate: number): Promise<void> {
+async function speakViaStudioTTS(text: string, rate: number, epoch: number): Promise<void> {
   const cleanText = text.trim();
   const cacheKey = `tts:${cleanText}`;
   let base64 = await getCachedAudio(cacheKey);
+  if (epoch !== playbackEpoch) return;
 
   if (!base64) {
-    const res = await fetch('/api/tts', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify({ text: cleanText }),
-    });
+    const controller = new AbortController();
+    activeTtsAbort = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 18000);
+    let res: Response;
+    try {
+      res = await fetch('/api/tts', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ text: cleanText }),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      clearTimeout(timeoutId);
+      if (activeTtsAbort === controller) activeTtsAbort = null;
+      if (epoch !== playbackEpoch) return;
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error('Stüdyo seslendirme zaman aşımına uğradı.');
+      }
+      throw err;
+    }
+    clearTimeout(timeoutId);
+    if (activeTtsAbort === controller) activeTtsAbort = null;
+    if (epoch !== playbackEpoch) return;
 
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
@@ -150,9 +176,14 @@ async function speakViaStudioTTS(text: string, rate: number): Promise<void> {
     }
   }
 
+  if (epoch !== playbackEpoch) return;
   if (!base64) throw new Error('Ses verisi alınamadı.');
 
   return new Promise((resolve, reject) => {
+    if (epoch !== playbackEpoch) {
+      resolve();
+      return;
+    }
     let audioUrl: string;
     try {
       audioUrl = base64ToWavObjectUrl(base64);
@@ -179,10 +210,18 @@ async function speakViaStudioTTS(text: string, rate: number): Promise<void> {
     };
     audio.onerror = () => {
       cleanup();
+      if (epoch !== playbackEpoch) {
+        resolve();
+        return;
+      }
       reject(new Error('Ses dosyası oynatılamadı.'));
     };
     audio.play().catch((err) => {
       cleanup();
+      if (epoch !== playbackEpoch) {
+        resolve();
+        return;
+      }
       reject(err);
     });
   });
@@ -193,15 +232,16 @@ export async function speakArabic(
   options: { speed: 'normal' | 'slow'; mode: 'auto' | 'studio' | 'browser' }
 ): Promise<void> {
   stopSpeech();
+  const epoch = playbackEpoch;
   sequenceCancelled = false;
   const rate = options.speed === 'slow' ? 0.68 : 1.0;
 
   if (options.mode === 'studio') {
     try {
-      await speakViaStudioTTS(text, rate);
+      await speakViaStudioTTS(text, rate, epoch);
       return;
     } catch (studioErr) {
-      // Fallback to browser TTS if Studio TTS is unreachable
+      if (epoch !== playbackEpoch) return;
       try {
         await speakViaBrowser(text, rate, true);
         return;
@@ -216,8 +256,9 @@ export async function speakArabic(
       await speakViaBrowser(text, rate, true);
       return;
     } catch (browserErr) {
+      if (epoch !== playbackEpoch) return;
       try {
-        await speakViaStudioTTS(text, rate);
+        await speakViaStudioTTS(text, rate, epoch);
         return;
       } catch {
         throw browserErr;
@@ -233,16 +274,17 @@ export async function speakArabic(
       await speakViaBrowser(text, rate, false);
       return;
     } catch {
-      // Continue to Studio TTS
+      if (epoch !== playbackEpoch) return;
     }
   }
 
   // 2. Try high-fidelity Gemini Studio TTS (/api/tts)
   try {
-    await speakViaStudioTTS(text, rate);
+    await speakViaStudioTTS(text, rate, epoch);
     return;
   } catch (studioErr) {
-    // 3. Fallback to OS/Browser SpeechSynthesis with lang='ar-SA' (works on Android/iOS even when getVoices() is empty)
+    if (epoch !== playbackEpoch) return;
+    // 3. Fallback to OS/Browser SpeechSynthesis with lang='ar-SA'
     try {
       await speakViaBrowser(text, rate, true);
       return;
@@ -257,28 +299,32 @@ export async function speakArabicSequence(
   options: { speed: 'normal' | 'slow'; mode: 'auto' | 'studio' | 'browser'; onStep?: (idx: number) => void }
 ): Promise<void> {
   stopSpeech();
+  const epoch = playbackEpoch;
   sequenceCancelled = false;
   for (let i = 0; i < texts.length; i++) {
-    if (sequenceCancelled) break;
+    if (sequenceCancelled || epoch !== playbackEpoch) break;
     options.onStep?.(i);
     const rate = options.speed === 'slow' ? 0.68 : 1.0;
     try {
       if (options.mode === 'studio') {
-        await speakViaStudioTTS(texts[i], rate);
+        await speakViaStudioTTS(texts[i], rate, epoch);
       } else if (options.mode === 'browser' || findArabicVoice()) {
         await speakViaBrowser(texts[i], rate, true);
       } else {
-        await speakViaStudioTTS(texts[i], rate);
+        await speakViaStudioTTS(texts[i], rate, epoch);
       }
     } catch {
+      if (sequenceCancelled || epoch !== playbackEpoch) break;
       try {
         await speakViaBrowser(texts[i], rate, true);
       } catch {
         break;
       }
     }
-    if (sequenceCancelled) break;
+    if (sequenceCancelled || epoch !== playbackEpoch) break;
     await new Promise((r) => setTimeout(r, 320));
   }
-  options.onStep?.(-1);
+  if (epoch === playbackEpoch) {
+    options.onStep?.(-1);
+  }
 }

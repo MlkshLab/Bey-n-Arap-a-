@@ -8,6 +8,7 @@ import {
   FileText,
   Layers,
   Loader2,
+  PenTool,
   Sparkles,
   Trash2,
   Volume2,
@@ -17,13 +18,14 @@ import { SARF_PRACTICE_SENTENCES } from '../data/storiesData';
 import { ArabicTokenView } from '../components/ArabicTokenView';
 import { IrabAnalyzerView } from '../components/IrabAnalyzerView';
 import { ReaderToolbar } from '../components/ReaderToolbar';
+import { TashkeelPracticeView } from '../components/TashkeelPracticeView';
 import { WordTasrifPanel } from '../components/WordTasrifPanel';
 import { analyzeArabicPassage } from '../services/aiApi';
 import { loadLocalJson, saveLocalJson } from '../services/cacheDb';
-import { speakArabic } from '../services/speechService';
+import { speakArabic, stopSpeech } from '../services/speechService';
 import { scrollToElement, scrollToTop } from '../utils/scrollNavigation';
 
-type SarfSubTab = 'sarf' | 'irab';
+type SarfSubTab = 'sarf' | 'irab' | 'tashkeel';
 
 interface SarfNahivModuleProps {
   settings: AppSettings;
@@ -51,10 +53,18 @@ export const SarfNahivModule: React.FC<SarfNahivModuleProps> = ({
   const [openTasrifCards, setOpenTasrifCards] = useState<Record<string, boolean>>({});
   const [selectedTasrifTokenIdx, setSelectedTasrifTokenIdx] = useState<Record<string, number>>({});
   const resultsGridRef = useRef<HTMLDivElement | null>(null);
+  const playTokenRef = useRef(0);
 
   useEffect(() => {
     saveLocalJson('beyan_sarf_custom_sentences_v3', customSentences);
   }, [customSentences]);
+
+  useEffect(() => {
+    return () => {
+      playTokenRef.current += 1;
+      stopSpeech();
+    };
+  }, []);
 
   const allSentences = [...customSentences, ...SARF_PRACTICE_SENTENCES];
 
@@ -87,6 +97,7 @@ export const SarfNahivModule: React.FC<SarfNahivModuleProps> = ({
   };
 
   const handleSpeakSentence = async (sentence: ArabicSentence) => {
+    const token = ++playTokenRef.current;
     setSpeakingId(sentence.id);
     setErrorMsg(null);
     try {
@@ -95,9 +106,13 @@ export const SarfNahivModule: React.FC<SarfNahivModuleProps> = ({
         mode: settings.ttsMode,
       });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Seslendirme başarısız oldu.');
+      if (playTokenRef.current === token) {
+        setErrorMsg(err instanceof Error ? err.message : 'Seslendirme başarısız oldu.');
+      }
     } finally {
-      setSpeakingId(null);
+      if (playTokenRef.current === token) {
+        setSpeakingId(null);
+      }
     }
   };
 
@@ -120,6 +135,9 @@ export const SarfNahivModule: React.FC<SarfNahivModuleProps> = ({
   };
 
   const handleSwitchSubTab = (tab: SarfSubTab) => {
+    playTokenRef.current += 1;
+    stopSpeech();
+    setSpeakingId(null);
     setActiveSubTab(tab);
     scrollToTop();
   };
@@ -127,23 +145,27 @@ export const SarfNahivModule: React.FC<SarfNahivModuleProps> = ({
   return (
     <div className="space-y-6">
       {/* Header & Sub-Tab Switcher */}
-      <section className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+      <section className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
             {activeSubTab === 'sarf'
               ? 'Sarf & Nahiv Okuma Stüdyosu'
-              : 'Metin İ‘râb Çözümleme Stüdyosu'}
+              : activeSubTab === 'irab'
+                ? 'Metin İ‘râb Çözümleme'
+                : 'Harekeleme Atölyesi'}
           </h1>
-          <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400 max-w-2xl">
+          <p className="mt-1 text-sm text-slate-600 dark:text-slate-400 max-w-2xl">
             {activeSubTab === 'sarf'
               ? 'Kelimeleri türüne göre renklerle takip edin, bitişik zamirleri kök kelimeden ayırarak görün, diğer okunuş vecihlerini ve 24 Emsile-i Muhtelife ile 14 şahıs çekim tablosunu inceleyin.'
-              : 'Arapça metinleri kelime kelime çözümleyin; öge, i‘râb hâli, alâmet, canlı âmil–ma‘mûl bağı ve cümle mahalli analizlerini inceleyip Kendini Dene moduyla pekiştirin.'}
+              : activeSubTab === 'irab'
+                ? 'Kelimeye dokunun; öge, i‘râb hâli, alâmet ve âmil–ma‘mûl bağını tek bakışta görün.'
+                : 'Harekesiz metin veya sayfa fotoğrafı yükleyin, harf harf kendi harekelerinizi verin; kontrol edip doğru harekeli hâlini Sarf ve İ‘râb açıklamalarıyla görün.'}
           </p>
         </div>
 
-        {/* Two-Way Sub-Tab Switcher */}
+        {/* Three-Way Sub-Tab Switcher */}
         <div
-          className="inline-flex self-start lg:self-end rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 shrink-0"
+          className="inline-flex flex-wrap self-start lg:self-end rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 shrink-0"
           role="tablist"
           aria-label="Sarf ve Nahiv alt sekmeleri"
         >
@@ -152,34 +174,54 @@ export const SarfNahivModule: React.FC<SarfNahivModuleProps> = ({
             role="tab"
             aria-selected={activeSubTab === 'sarf'}
             onClick={() => handleSwitchSubTab('sarf')}
-            className={`min-h-[40px] inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+            className={`min-h-[40px] inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeSubTab === 'sarf'
                 ? 'bg-teal-700 text-white dark:bg-teal-600'
                 : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
           >
             <Layers className="w-4 h-4" />
-            <span>Sarf &amp; Kelime Okuma</span>
+            <span>Sarf &amp; Okuma</span>
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={activeSubTab === 'irab'}
             onClick={() => handleSwitchSubTab('irab')}
-            className={`min-h-[40px] inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs sm:text-sm font-semibold transition-colors cursor-pointer ${
+            className={`min-h-[40px] inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeSubTab === 'irab'
                 ? 'bg-teal-700 text-white dark:bg-teal-600'
                 : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
             }`}
           >
             <FileText className="w-4 h-4" />
-            <span>Metin İ‘râb Çözümleme</span>
+            <span>İ‘râb Çözümleme</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'tashkeel'}
+            onClick={() => handleSwitchSubTab('tashkeel')}
+            className={`min-h-[40px] inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeSubTab === 'tashkeel'
+                ? 'bg-teal-700 text-white dark:bg-teal-600'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <PenTool className="w-4 h-4" />
+            <span>Harekeleme</span>
           </button>
         </div>
       </section>
 
       {activeSubTab === 'irab' ? (
         <IrabAnalyzerView
+          settings={settings}
+          onUpdateSettings={onUpdateSettings}
+          onSelectToken={onSelectToken}
+        />
+      ) : activeSubTab === 'tashkeel' ? (
+        <TashkeelPracticeView
           settings={settings}
           onUpdateSettings={onUpdateSettings}
           onSelectToken={onSelectToken}

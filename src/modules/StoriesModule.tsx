@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -23,6 +23,7 @@ import { ArabicTokenView } from '../components/ArabicTokenView';
 import { ReaderToolbar } from '../components/ReaderToolbar';
 import { generateLeveledStory } from '../services/aiApi';
 import { speakArabic, speakArabicSequence, stopSpeech } from '../services/speechService';
+import { stripHarakat } from '../utils/arabicText';
 import { scrollToElement } from '../utils/scrollNavigation';
 
 interface StoriesModuleProps {
@@ -68,6 +69,7 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
 
   const storyListRef = useRef<HTMLElement | null>(null);
   const storyReaderRef = useRef<HTMLElement | null>(null);
+  const playTokenRef = useRef(0);
 
   const [showTranslations, setShowTranslations] = useState(true);
   const [playingLineIdx, setPlayingLineIdx] = useState<number>(-1);
@@ -77,7 +79,18 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
   const [genTopic, setGenTopic] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const fontClass =
+    settings.arabicFont === 'amiri' ? 'font-arabic-amiri' : 'font-arabic-scheherazade';
+
+  useEffect(() => {
+    return () => {
+      playTokenRef.current += 1;
+      stopSpeech();
+    };
+  }, []);
+
   const handleSelectStory = (storyId: string) => {
+    playTokenRef.current += 1;
     stopSpeech();
     setPlayingLineIdx(-1);
     setActiveStoryId(storyId);
@@ -88,6 +101,7 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
     setLevelFilter(lvl);
     const matching = lvl === 'ALL' ? allStories : allStories.filter((s) => s.level === lvl);
     if (matching.length > 0 && !matching.some((s) => s.id === activeStory?.id)) {
+      playTokenRef.current += 1;
       stopSpeech();
       setPlayingLineIdx(-1);
       setActiveStoryId(matching[0].id);
@@ -105,22 +119,29 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
   const handlePlayAll = async () => {
     if (!activeStory) return;
     if (playingLineIdx >= 0) {
+      playTokenRef.current += 1;
       stopSpeech();
       setPlayingLineIdx(-1);
       return;
     }
+    const token = ++playTokenRef.current;
     setErrorMsg(null);
     await speakArabicSequence(
       activeStory.sentences.map((s) => s.arabic),
       {
         speed: settings.playbackSpeed,
         mode: settings.ttsMode,
-        onStep: (idx) => setPlayingLineIdx(idx),
+        onStep: (idx) => {
+          if (playTokenRef.current === token) {
+            setPlayingLineIdx(idx);
+          }
+        },
       }
     );
   };
 
   const handlePlaySentence = async (arabic: string, idx: number) => {
+    const token = ++playTokenRef.current;
     setErrorMsg(null);
     setPlayingLineIdx(idx);
     try {
@@ -129,9 +150,13 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
         mode: settings.ttsMode,
       });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Seslendirme başarısız oldu.');
+      if (playTokenRef.current === token) {
+        setErrorMsg(err instanceof Error ? err.message : 'Seslendirme başarısız oldu.');
+      }
     } finally {
-      setPlayingLineIdx(-1);
+      if (playTokenRef.current === token) {
+        setPlayingLineIdx(-1);
+      }
     }
   };
 
@@ -308,9 +333,9 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
                 <div
                   dir="rtl"
                   lang="ar"
-                  className="mt-2 font-arabic-scheherazade text-xl font-bold text-slate-900 dark:text-slate-100"
+                  className={`mt-2 ${fontClass} text-xl font-bold text-slate-900 dark:text-slate-100`}
                 >
-                  {settings.showHarakat ? story.title : story.title.replace(/[\u064B-\u065F\u0670]/g, '')}
+                  {settings.showHarakat ? story.title : stripHarakat(story.title)}
                 </div>
                 <div className="mt-0.5 text-sm font-medium text-slate-600 dark:text-slate-300">
                   {story.titleTr}
@@ -348,9 +373,9 @@ export const StoriesModule: React.FC<StoriesModuleProps> = ({
                 <h2
                   dir="rtl"
                   lang="ar"
-                  className="mt-2 font-arabic-scheherazade text-3xl sm:text-4xl font-bold text-slate-900 dark:text-slate-100 text-right sm:text-left"
+                  className={`mt-2 ${fontClass} text-3xl sm:text-4xl font-bold text-slate-900 dark:text-slate-100 text-right sm:text-left`}
                 >
-                  {activeStory.title}
+                  {settings.showHarakat ? activeStory.title : stripHarakat(activeStory.title)}
                 </h2>
                 <p className="mt-1 text-base font-medium text-slate-600 dark:text-slate-300">
                   {activeStory.titleTr}

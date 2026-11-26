@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Loader2, Sparkles, Volume2 } from 'lucide-react';
 import type { AlternativeReading, AppSettings, WordTasrifResult } from '../types/arabic';
 import { fetchWordTasrif } from '../services/aiApi';
-import { speakArabic } from '../services/speechService';
+import { speakArabic, stopSpeech } from '../services/speechService';
 import { stripHarakat } from '../utils/arabicText';
 
 interface WordTasrifPanelProps {
@@ -37,6 +37,7 @@ export const WordTasrifPanel: React.FC<WordTasrifPanelProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [speakingText, setSpeakingText] = useState<string | null>(null);
+  const playTokenRef = useRef(0);
 
   const fontClass =
     settings.arabicFont === 'amiri' ? 'font-arabic-amiri' : 'font-arabic-scheherazade';
@@ -71,9 +72,17 @@ export const WordTasrifPanel: React.FC<WordTasrifPanelProps> = ({
     };
   }, [activeWord, root, context]);
 
+  useEffect(() => {
+    return () => {
+      playTokenRef.current += 1;
+      stopSpeech();
+    };
+  }, []);
+
   const handlePlay = async (arabicText: string) => {
     const clean = arabicText.trim();
     if (!clean || clean === '-') return;
+    const token = ++playTokenRef.current;
     setSpeakingText(clean);
     try {
       await speakArabic(clean, {
@@ -83,7 +92,9 @@ export const WordTasrifPanel: React.FC<WordTasrifPanelProps> = ({
     } catch {
       // Ignore playback error
     } finally {
-      setSpeakingText(null);
+      if (playTokenRef.current === token) {
+        setSpeakingText(null);
+      }
     }
   };
 

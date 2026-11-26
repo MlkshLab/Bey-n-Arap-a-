@@ -60,10 +60,15 @@ export interface DialogueLine {
 export interface DialogueTopic {
   id: string;
   category: string;
+  level?: CEFRLevel;
   title: string;
   titleAr: string;
   subtitle: string;
   isCustom?: boolean;
+  keyExpressions?: Array<{
+    arabic: string;
+    meaningTr: string;
+  }>;
   lines: DialogueLine[];
 }
 
@@ -362,6 +367,50 @@ export interface IrabDocument {
   translationTr: string;
   sentences: IrabSentenceAnalysis[];
 }
+
+export type TashkeelMode = 'full' | 'ending';
+
+export type TashkeelWordStatus = 'correct' | 'partial' | 'wrong' | 'skipped';
+
+export interface TashkeelWordAnalysis {
+  index: number;
+  bare: string;
+  correctVocalized: string;
+  alternativeVocalized?: string;
+  punctuationBefore?: string;
+  punctuationAfter?: string;
+  pos: PartOfSpeech;
+  root?: string;
+  pattern?: string;
+  meaningTr: string;
+  irabRoleTr: string;
+  sarfNoteTr: string;
+  explanationTr: string;
+}
+
+export interface TashkeelAnalysisDocument {
+  id: string;
+  titleTr: string;
+  sourceNoteTr?: string;
+  rawBareText: string;
+  vocalizedText: string;
+  translationTr: string;
+  grammarSummaryTr: string;
+  words: TashkeelWordAnalysis[];
+  createdAt: number;
+}
+
+export interface TashkeelArchiveItem {
+  id: string;
+  titleTr: string;
+  rawText: string;
+  mode: TashkeelMode;
+  scorePct?: number;
+  createdAt: number;
+  userWords?: string[];
+  analysis?: TashkeelAnalysisDocument;
+}
+
 
 
 

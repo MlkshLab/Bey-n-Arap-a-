@@ -2,7 +2,7 @@
 
 ## 1. Data Invariants
 1. A `UserProfile` document at `/users/{userId}` can only be read, created, or updated by the authenticated, email-verified user whose `request.auth.uid == userId`.
-2. A `VocabularyItem`, `LearningProgress`, `CustomStory`, or `CustomExercise` document under `/users/{userId}/...` cannot exist without a valid parent `/users/{userId}` document belonging to `request.auth.uid`.
+2. A `VocabularyItem`, `LearningProgress`, `CustomStory`, `CustomExercise`, or `CustomDialogue` document under `/users/{userId}/...` cannot exist without a valid parent `/users/{userId}` document belonging to `request.auth.uid`.
 3. `uid`, `ownerId`, `id`, and `createdAt` are immutable once created.
 4. `createdAt` and `updatedAt` must always equal `request.time` on creation and update respectively.
 5. No shadow/ghost fields are permitted (`hasOnly` enforced on create and `affectedKeys().hasOnly` on update).
