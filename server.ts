@@ -172,6 +172,19 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   }
 }
 
+function isNonRetryableApiError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return (
+    message.includes('429') ||
+    message.includes('RESOURCE_EXHAUSTED') ||
+    message.includes('API_KEY_INVALID') ||
+    message.includes('API key not valid') ||
+    message.includes('PERMISSION_DENIED') ||
+    message.includes('UNAUTHENTICATED') ||
+    message.includes('NOT_FOUND')
+  );
+}
+
 async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
   let lastErr: unknown;
   for (let i = 0; i <= retries; i++) {
@@ -179,6 +192,9 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
       return await fn();
     } catch (err) {
       lastErr = err;
+      if (isNonRetryableApiError(err)) {
+        throw err;
+      }
       if (i < retries) {
         await new Promise((r) => setTimeout(r, 400 * (i + 1)));
       }
@@ -215,7 +231,10 @@ function sendApiError(res: express.Response, err: unknown) {
   const message = err instanceof Error ? err.message : String(err);
   console.error('[API Error]', message);
   if (message.includes('429') || message.includes('RESOURCE_EXHAUSTED')) {
-    return res.status(429).json({ error: 'API kullanım kotası geçici olarak doldu. Lütfen biraz sonra tekrar deneyin.' });
+    return res.status(429).json({
+      error:
+        'Ücretsiz API kullanım kotası doldu. Daha sonra tekrar deneyebilir veya Ayarlar > Secrets panelinden faturalandırmalı bir API anahtarı seçerek kotayı artırabilirsiniz.',
+    });
   }
   if (
     message.includes('API_KEY_INVALID') ||
@@ -225,6 +244,11 @@ function sendApiError(res: express.Response, err: unknown) {
     message.includes('UNAUTHENTICATED')
   ) {
     return res.status(400).json({ error: 'Yapay zekâ servisi anahtarı geçersiz veya eksik. Ayarlar > Secrets bölümünü kontrol edin.' });
+  }
+  if (message.includes('Timeout after')) {
+    return res.status(504).json({
+      error: 'Analiz beklenenden uzun sürdü. Lütfen tekrar deneyin.',
+    });
   }
   return res.status(500).json({ error: 'İstek işlenirken geçici bir sunucu hatası oluştu.' });
 }
@@ -292,7 +316,7 @@ Kurallar:
         withRetry(
           () =>
             ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
+              model: 'gemini-3.1-flash-lite',
               contents: {
                 parts: [
                   {
@@ -362,7 +386,7 @@ Kurallar:
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, model: 'gemini-4-hydrogen', cacheSize: memoryCache.size });
+    res.json({ ok: true, model: 'gemini-3.1-flash-lite', cacheSize: memoryCache.size });
   });
 
   // 1. Analyze arbitrary Arabic passage or single word for Sarf & Nahiv reading mode (Two-Stage Cross-Verification)
@@ -442,116 +466,6 @@ Metin:\n\n${text}`,
         }>;
       }>(stage1Response.text, { sentences: [] });
 
-      // STAGE 2: Surgical Cross-Verification & Patching with gemini-4-hydrogen
-      try {
-        const stage2Response = await withTimeout(
-          withRetry(
-            () =>
-              ai.models.generateContent({
-                model: 'gemini-4-hydrogen',
-                contents: `Kullanıcının Girdiği Arapça İbare: "${text}"
-1. Aşama Taslak Analiz JSON:
-${JSON.stringify(stage1Data)}
-
-GÖREVİN (HIZLI ÇAPRAZ DENETİM VE DÜZELTME YAMA ÜRETİMİ):
-Yukarıdaki taslak analizi Emsile, Binâ, Maksûd, İzzî ve Kamus ölçütleriyle denetle. SADECE hatalı veya eksik olan alanlar için düzeltme yaması (sentencePatches) döndür; her şey doğruysa isAccurate: true ve boş dizi döndür:
-1. Bâb ve Ta‘diye Denetimi: Mezîd bir bâbın manası sülâsî mücerred manasıyla karışmışsa düzelt.
-2. Kök ve İ‘lâl Denetimi: Ecvef (اِحْتَاجَ -> ح - و - ج), Mudâaf (أَحَبَّ -> ح - ب - ب), Nâkıs, Misâl, Lefîf ve Mehmûz kelimelerin kök/vezin hatası varsa düzelt.
-3. Sîga Denetimi: Her kelimenin siga alanı (kip, binâ-i mâlûm/meçhûl, şahıs/sayı/cinsiyet veya müştak isim/harf türü) kelime ve bağlamla %100 uyumlu mu? Hatalıysa düzelt.
-4. Çok Vecihli Kelimeler: Tek kelime/harekesiz girdilerde eksik alternativeReadings varsa ekle.`,
-                config: {
-                  thinkingConfig: {
-                    thinkingLevel: ThinkingLevel.LOW,
-                  },
-                  responseMimeType: 'application/json',
-                  responseSchema: {
-                    type: Type.OBJECT,
-                    properties: {
-                      isAccurate: { type: Type.BOOLEAN },
-                      sentencePatches: {
-                        type: Type.ARRAY,
-                        items: {
-                          type: Type.OBJECT,
-                          properties: {
-                            sentenceIndex: { type: Type.INTEGER },
-                            arabic: { type: Type.STRING },
-                            translationTr: { type: Type.STRING },
-                            grammarFocus: { type: Type.STRING },
-                            tokenPatches: {
-                              type: Type.ARRAY,
-                              items: {
-                                type: Type.OBJECT,
-                                properties: {
-                                  tokenIndex: { type: Type.INTEGER },
-                                  surface: { type: Type.STRING },
-                                  stem: { type: Type.STRING },
-                                  attachedPronoun: { type: Type.STRING },
-                                  attachedPronounMeaning: { type: Type.STRING },
-                                  pos: { type: Type.STRING, enum: ['isim', 'fiil', 'harf'] },
-                                  phonetic: { type: Type.STRING },
-                                  root: { type: Type.STRING },
-                                  pattern: { type: Type.STRING },
-                                  siga: { type: Type.STRING },
-                                  meaningTr: { type: Type.STRING },
-                                  grammarNote: { type: Type.STRING },
-                                  alternativeReadings: {
-                                    type: Type.ARRAY,
-                                    items: ALTERNATIVE_READING_SCHEMA,
-                                  },
-                                },
-                                required: ['tokenIndex'],
-                              },
-                            },
-                          },
-                          required: ['sentenceIndex'],
-                        },
-                      },
-                    },
-                    required: ['isAccurate', 'sentencePatches'],
-                  },
-                },
-              }),
-            1
-          ),
-          25000
-        );
-
-        const auditPatch = safeParseJson<{
-          isAccurate?: boolean;
-          sentencePatches?: Array<{
-            sentenceIndex: number;
-            arabic?: string;
-            translationTr?: string;
-            grammarFocus?: string;
-            tokenPatches?: Array<Record<string, unknown> & { tokenIndex: number }>;
-          }>;
-        }>(stage2Response.text, {});
-
-        if (Array.isArray(auditPatch.sentencePatches) && Array.isArray(stage1Data.sentences)) {
-          for (const sp of auditPatch.sentencePatches) {
-            const targetSentence = stage1Data.sentences[sp.sentenceIndex];
-            if (!targetSentence) continue;
-            if (sp.arabic) targetSentence.arabic = sp.arabic;
-            if (sp.translationTr) targetSentence.translationTr = sp.translationTr;
-            if (sp.grammarFocus) targetSentence.grammarFocus = sp.grammarFocus;
-            if (Array.isArray(sp.tokenPatches) && Array.isArray(targetSentence.tokens)) {
-              for (const tp of sp.tokenPatches) {
-                const targetToken = targetSentence.tokens[tp.tokenIndex];
-                if (!targetToken) continue;
-                const { tokenIndex: _ignored, ...patchFields } = tp;
-                for (const [k, v] of Object.entries(patchFields)) {
-                  if (v !== undefined && v !== null && v !== '') {
-                    targetToken[k] = v;
-                  }
-                }
-              }
-            }
-          }
-        }
-      } catch (auditErr) {
-        console.warn('[Passage Audit fallback to Stage 1]:', auditErr instanceof Error ? auditErr.message : String(auditErr));
-      }
-
       const normalizedSentences = (stage1Data.sentences || []).map((s, sIdx) => ({
         id: s.id || `s_${Date.now().toString(36)}_${sIdx}`,
         arabic: s.arabic || text,
@@ -609,85 +523,15 @@ Yukarıdaki taslak analizi Emsile, Binâ, Maksûd, İzzî ve Kamus ölçütleriy
 
       const stage1Token = safeParseJson<Record<string, unknown>>(stage1Response.text, {});
 
-      // Stage 2: Surgical Cross-Verification & Patching with gemini-4-hydrogen (30s cap)
-      let verifiedRaw: Record<string, unknown> = { ...stage1Token };
-      let stage2Verified = false;
-      try {
-        const stage2Response = await withTimeout(
-          withRetry(
-            () =>
-              ai.models.generateContent({
-                model: 'gemini-4-hydrogen',
-                contents: `Kelime: "${word}" (Bağlam: "${context || word}")
-1. Aşama Taslak Analiz JSON:
-${JSON.stringify(stage1Token)}
-
-GÖREVİN (ÇAPRAZ DENETİM VE SADECE HATALI ALANLAR İÇİN DÜZELTME):
-Taslağı Emsile, Binâ, Maksûd ve Kamus ölçütleriyle denetle. Tüm alanlar doğruysa yalnızca { "isAccurate": true } döndür; hata veya eksiklik varsa YALNIZCA düzeltilmesi gereken alanları doldur:
-1. Sülâsî Kök & Anlam Ayrımı: Fiil ve isimlerin (Ecvef اِحْتَاجَ -> ح - و - ج, Mudâaf أَحَبَّ -> ح - ب - ب, başı وَ/فَ/بِ/لِ ekli وَلَيْسَ -> ل - ي - س gibi) 3 harfli sülâsî kökü mutlaka ARAPÇA harflerle (ör: ش - ر - ف) yazılmış ve doğru mu? Benzer harfli farklı köklerin anlamlarını asla karıştırma (ör. ح - و - ج: حَاجَ/اِحْتَاجَ = ihtiyaç duymak; ح - ج - ج: حَجَّ = kastetmek/hacca gitmek, حَاجَّ = delille tartışmak).
-2. Bâb, Ta‘diye & Vasıl Hemzesi: Mücerred (فَعَلَ) ile mezîd bâbların (أَفْعَلَ, فَعَّلَ, فَاعَلَ, تَفَعَّلَ, اِفْتَعَلَ, اِسْتَفْعَلَ) vezin ve Türkçe lügat manaları doğru mu? 7/8/10. bâblarda (اِنْفَعَلَ, اِفْتَعَلَ, اِسْتَفْعَلَ) hemze kat‘ (إِ) değil vasıl hemzesi (اِ) ile yazılmalıdır (اِحْتَاجَ - اِحْتِيَاجًا).
-3. Sîga (Kip · Binâ · Şahıs/Tür): siga alanı kelimenin gerçek sîgasıyla %100 örtüşüyor mu? (Örn: تَشَرَّفْتُ -> Fi‘l-i Mâzî Binâ-i Mâlûm · Nefs-i Mütekellim Vahde (1. Tekil); يَسْتَقْبِلُونَ -> Fi‘l-i Muzâri Binâ-i Mâlûm · Cemi Müzekker Gâib (3. Çoğul Eril); رِسَالَةٌ/كِتَابَةٌ gibi فِعَالَةٌ vezinleri Binâ-i Merre/Nev‘ değildir, İsim / Masdar-ı Semâîdir). Yanlış veya eksikse düzelt.
-4. Okunuş Vecihleri: Eksik veya hatalı alternativeReadings varsa sadece o diziyi düzelt.`,
-                config: {
-                  thinkingConfig: {
-                    thinkingLevel: ThinkingLevel.LOW,
-                  },
-                  responseMimeType: 'application/json',
-                  responseSchema: {
-                    type: Type.OBJECT,
-                    properties: {
-                      isAccurate: { type: Type.BOOLEAN },
-                      surface: { type: Type.STRING },
-                      stem: { type: Type.STRING },
-                      attachedPronoun: { type: Type.STRING },
-                      attachedPronounMeaning: { type: Type.STRING },
-                      pos: { type: Type.STRING, enum: ['isim', 'fiil', 'harf'] },
-                      phonetic: { type: Type.STRING },
-                      root: { type: Type.STRING },
-                      pattern: { type: Type.STRING },
-                      siga: { type: Type.STRING },
-                      meaningTr: { type: Type.STRING },
-                      grammarNote: { type: Type.STRING },
-                      alternativeReadings: {
-                        type: Type.ARRAY,
-                        items: ALTERNATIVE_READING_SCHEMA,
-                      },
-                    },
-                    required: ['isAccurate'],
-                  },
-                },
-              }),
-            2
-          ),
-          35000
-        );
-
-        const parsedStage2 = safeParseJson<Record<string, unknown>>(stage2Response.text, {});
-        if (parsedStage2 && typeof parsedStage2 === 'object' && typeof parsedStage2.isAccurate === 'boolean') {
-          stage2Verified = true;
-          const { isAccurate: _ignored, ...patchFields } = parsedStage2;
-          for (const [k, v] of Object.entries(patchFields)) {
-            if (v !== undefined && v !== null && v !== '') {
-              if (k === 'alternativeReadings' && Array.isArray(v) && v.length === 0) {
-                continue;
-              }
-              verifiedRaw[k] = v;
-            }
-          }
-        }
-      } catch (auditErr) {
-        console.warn('[Word Analyze Stage 2 fallback to Stage 1]:', auditErr instanceof Error ? auditErr.message : String(auditErr));
-      }
-
-      const finalToken = auditAndNormalizeToken(verifiedRaw, word);
+      const finalToken = auditAndNormalizeToken(stage1Token, word);
       const hasValidArabicRoot =
         finalToken.pos === 'harf' ||
         (finalToken.root !== '-' && !/[a-zA-ZçğıöşüÇĞİÖŞÜ]/.test(finalToken.root));
 
-      if (stage2Verified && hasValidArabicRoot) {
+      if (hasValidArabicRoot) {
         setCached(cacheKey, finalToken);
       }
-      return res.json({ token: finalToken, cached: false, crossVerified: stage2Verified && hasValidArabicRoot });
+      return res.json({ token: finalToken, cached: false, crossVerified: hasValidArabicRoot });
     } catch (err) {
       return sendApiError(res, err);
     }
@@ -845,119 +689,6 @@ DİKKAT:
         derivatives?: Array<Record<string, unknown>>;
         alternativeReadings?: Array<Record<string, unknown>>;
       }>(stage1Response.text, {});
-
-      // STAGE 2: Surgical Cross-Verification & Patching with gemini-4-hydrogen (25s cap)
-      try {
-        const stage2Response = await withTimeout(
-          withRetry(
-            () =>
-              ai.models.generateContent({
-                model: 'gemini-4-hydrogen',
-                contents: `İncelenen Arapça Kelime: "${word}" (Kök: "${root}")
-1. Aşama Taslak Tasrîf JSON:
-${JSON.stringify(stage1Tasrif)}
-
-GÖREVİN (SARF & İ‘LÂL DENETİMİ — SADECE YAMA ÜRET):
-Taslağı satır satır kontrol et. Her satır doğruysa isAccurate: true ve boş yamalar döndür. Yalnızca hata bulduğun satırlar için yama döndür:
-1. Muttaride (index 0..13): Ecvef (حاج/قال -> قُلْتَ/قُلْنَ), Mudâaf (مدّ/أحبّ -> مَدَدْتَ/أَحْبَبْنَ), Nâkıs (لَمْ يَرْمِ/اِرْمِ), lâzım/müteaddî meçhûl harekeleri ve anlamlar.
-2. Muhtelife (order 1..24): 6 (لَمْ), 7 (لَمَّا), 8 (مَا), 9 (لَا), 10 (لَنْ), 11 (لِـ), 12 (لَا), 13 (Emr-i Hâzır), 14 (لَا تَـ...) edat/hareke/anlamları.
-3. Bâb, İ‘lâl, Vasıl Hemzesi ve Lügat Manası: Mezîd bâb manaları mücerred ile ve yakın harfli başka köklerle (ör. ح-و-ج vs ح-ج-ج) karışmamalı; 7/8/10. bâblarda vasıl hemzesi (اِ) korunmalı; Ecvef mâzî (حَوَجَ->حَاجَ) açıklaması nakil değil i‘lâl bi’l-kalb olarak yazılmalı.`,
-                config: {
-                  thinkingConfig: {
-                    thinkingLevel: ThinkingLevel.LOW,
-                  },
-                  responseMimeType: 'application/json',
-                  responseSchema: {
-                    type: Type.OBJECT,
-                    properties: {
-                      isAccurate: { type: Type.BOOLEAN },
-                      babNameTr: { type: Type.STRING },
-                      aksamTr: { type: Type.STRING },
-                      summaryNoteTr: { type: Type.STRING },
-                      muttaridePatches: {
-                        type: Type.ARRAY,
-                        items: {
-                          type: Type.OBJECT,
-                          properties: {
-                            index: { type: Type.INTEGER, description: '0 ile 13 arası muttaride satır indeksi' },
-                            maziAr: { type: Type.STRING },
-                            maziMechulAr: { type: Type.STRING },
-                            muzariAr: { type: Type.STRING },
-                            muzariMechulAr: { type: Type.STRING },
-                            emirAr: { type: Type.STRING },
-                            meaningTr: { type: Type.STRING },
-                          },
-                          required: ['index'],
-                        },
-                      },
-                      muhtelifePatches: {
-                        type: Type.ARRAY,
-                        items: {
-                          type: Type.OBJECT,
-                          properties: {
-                            order: { type: Type.INTEGER, description: '1 ile 24 arası Emsile sıra numarası' },
-                            arabic: { type: Type.STRING },
-                            phonetic: { type: Type.STRING },
-                            pattern: { type: Type.STRING },
-                            meaningTr: { type: Type.STRING },
-                            usageNoteTr: { type: Type.STRING },
-                          },
-                          required: ['order'],
-                        },
-                      },
-                    },
-                    required: ['isAccurate', 'muttaridePatches', 'muhtelifePatches'],
-                  },
-                },
-              }),
-            1
-          ),
-          25000
-        );
-
-        const patch = safeParseJson<{
-          isAccurate?: boolean;
-          babNameTr?: string;
-          aksamTr?: string;
-          summaryNoteTr?: string;
-          muttaridePatches?: Array<Record<string, unknown> & { index: number }>;
-          muhtelifePatches?: Array<Record<string, unknown> & { order: number }>;
-        }>(stage2Response.text, {});
-
-        if (patch.babNameTr) stage1Tasrif.babNameTr = patch.babNameTr;
-        if (patch.aksamTr) stage1Tasrif.aksamTr = patch.aksamTr;
-        if (patch.summaryNoteTr) stage1Tasrif.summaryNoteTr = patch.summaryNoteTr;
-
-        if (Array.isArray(patch.muttaridePatches) && Array.isArray(stage1Tasrif.muttaride)) {
-          for (const mp of patch.muttaridePatches) {
-            const targetRow = stage1Tasrif.muttaride[mp.index];
-            if (!targetRow) continue;
-            const { index: _ignored, ...fields } = mp;
-            for (const [k, v] of Object.entries(fields)) {
-              if (v !== undefined && v !== null && v !== '') {
-                targetRow[k] = v;
-              }
-            }
-          }
-        }
-
-        if (Array.isArray(patch.muhtelifePatches) && Array.isArray(stage1Tasrif.muhtelife)) {
-          for (const ep of patch.muhtelifePatches) {
-            const targetRow =
-              stage1Tasrif.muhtelife.find((item) => Number(item.order) === Number(ep.order)) ||
-              stage1Tasrif.muhtelife[Number(ep.order) - 1];
-            if (!targetRow) continue;
-            const { order: _ignored, ...fields } = ep;
-            for (const [k, v] of Object.entries(fields)) {
-              if (v !== undefined && v !== null && v !== '') {
-                targetRow[k] = v;
-              }
-            }
-          }
-        }
-      } catch (auditErr) {
-        console.warn('[Tasrif Audit fallback to Stage 1]:', auditErr instanceof Error ? auditErr.message : String(auditErr));
-      }
 
       const finalTasrif = auditAndNormalizeTasrif(stage1Tasrif as Partial<WordTasrifResult>, word);
 
@@ -1676,129 +1407,7 @@ Metin:\n\n${text}`,
         sentences?: Array<Record<string, unknown>>;
       }>(stage1Response.text, { sentences: [] });
 
-      // STAGE 2: Surgical Nahiv & Âmil–Ma‘mûl Cross-Verification with gemini-4-hydrogen
-      try {
-        const stage2Response = await withTimeout(
-          withRetry(
-            () =>
-              ai.models.generateContent({
-                model: 'gemini-4-hydrogen',
-                contents: `Kullanıcının İ‘râbı İstenen Arapça Metni: "${text}"
-1. Aşama Taslak İ‘râb JSON:
-${JSON.stringify(stage1Data)}
-
-GÖREVİN (NAHİV, ALÂMET, CÜMLE MAHALLİ VE ÂMİL–MA‘MÛL DENETİMİ):
-Yukarıdaki taslağı klasik Nahiv kaidelerine göre titizlikle denetle. SADECE hatalı alanlar için yama (sentencePatches) üret; her şey sahihse isAccurate: true ve boş dizi döndür:
-1. İ‘râb Alâmeti & Hâl Denetimi: Cem-i müzekker sâlim (و/ي), tesniye (ا/ي), cem-i müennes sâlim (nasb=kesre), gayr-i munsarif (cer=fetha), ef‘âl-i hamse, nâkıs/maksûr/mankûs takdîrî i‘râb ve mebnîlik hatalarını düzelt.
-2. Âmil–Ma‘mûl İndeks Denetimi: amilWordId ve mamulWordIds değerlerinin aynı cümledeki doğru kelime id'lerine işaret ettiğinden emin ol (ör. harf-i cer -> ism-i mecrûr, fiil -> fâil & mef‘ûl, muzâf -> muzâfün ileyh, inne/kâne -> isim & haber).
-3. Cümle Mahalli Denetimi: Yan cümlelerin (haber, sıfat, hâl, mef‘ûl, sıla, ibtidâiyye) cümle mahalli doğru yazılmış mı? Hatalıysa düzelt.`,
-                config: {
-                  thinkingConfig: {
-                    thinkingLevel: ThinkingLevel.LOW,
-                  },
-                  responseMimeType: 'application/json',
-                  responseSchema: {
-                    type: Type.OBJECT,
-                    properties: {
-                      isAccurate: { type: Type.BOOLEAN },
-                      titleTr: { type: Type.STRING },
-                      translationTr: { type: Type.STRING },
-                      sentencePatches: {
-                        type: Type.ARRAY,
-                        items: {
-                          type: Type.OBJECT,
-                          properties: {
-                            sentenceIndex: { type: Type.INTEGER },
-                            arabic: { type: Type.STRING },
-                            translationTr: { type: Type.STRING },
-                            sentenceTypeTr: { type: Type.STRING },
-                            sentenceMahalTr: { type: Type.STRING },
-                            nahivNoteTr: { type: Type.STRING },
-                            wordPatches: {
-                              type: Type.ARRAY,
-                              items: {
-                                type: Type.OBJECT,
-                                properties: {
-                                  wordIndex: { type: Type.INTEGER },
-                                  surface: { type: Type.STRING },
-                                  roleTr: { type: Type.STRING },
-                                  irabCase: {
-                                    type: Type.STRING,
-                                    enum: ['merfu', 'mansub', 'mecrur', 'meczum', 'mebni', 'mahalli'],
-                                  },
-                                  irabStateLabelTr: { type: Type.STRING },
-                                  signTr: { type: Type.STRING },
-                                  amilWordId: { type: Type.STRING },
-                                  amilLabelTr: { type: Type.STRING },
-                                  amilRelationTr: { type: Type.STRING },
-                                  mamulWordIds: {
-                                    type: Type.ARRAY,
-                                    items: { type: Type.STRING },
-                                  },
-                                  arabicIrab: { type: Type.STRING },
-                                  turkishExplanation: { type: Type.STRING },
-                                },
-                                required: ['wordIndex'],
-                              },
-                            },
-                          },
-                          required: ['sentenceIndex'],
-                        },
-                      },
-                    },
-                    required: ['isAccurate', 'sentencePatches'],
-                  },
-                },
-              }),
-            1
-          ),
-          28000
-        );
-
-        const auditPatch = safeParseJson<{
-          isAccurate?: boolean;
-          titleTr?: string;
-          translationTr?: string;
-          sentencePatches?: Array<{
-            sentenceIndex: number;
-            arabic?: string;
-            translationTr?: string;
-            sentenceTypeTr?: string;
-            sentenceMahalTr?: string;
-            nahivNoteTr?: string;
-            wordPatches?: Array<Record<string, unknown> & { wordIndex: number }>;
-          }>;
-        }>(stage2Response.text, {});
-
-        if (auditPatch.titleTr) stage1Data.titleTr = auditPatch.titleTr;
-        if (auditPatch.translationTr) stage1Data.translationTr = auditPatch.translationTr;
-
-        if (Array.isArray(auditPatch.sentencePatches) && Array.isArray(stage1Data.sentences)) {
-          for (const sp of auditPatch.sentencePatches) {
-            const targetSentence = stage1Data.sentences[sp.sentenceIndex];
-            if (!targetSentence) continue;
-            if (sp.arabic) targetSentence.arabic = sp.arabic;
-            if (sp.translationTr) targetSentence.translationTr = sp.translationTr;
-            if (sp.sentenceTypeTr) targetSentence.sentenceTypeTr = sp.sentenceTypeTr;
-            if (sp.sentenceMahalTr) targetSentence.sentenceMahalTr = sp.sentenceMahalTr;
-            if (sp.nahivNoteTr) targetSentence.nahivNoteTr = sp.nahivNoteTr;
-            if (Array.isArray(sp.wordPatches) && Array.isArray(targetSentence.words)) {
-              for (const wp of sp.wordPatches) {
-                const targetWord = targetSentence.words[wp.wordIndex] as Record<string, unknown> | undefined;
-                if (!targetWord) continue;
-                const { wordIndex: _ignored, ...patchFields } = wp;
-                for (const [k, v] of Object.entries(patchFields)) {
-                  if (v !== undefined && v !== null) {
-                    targetWord[k] = v;
-                  }
-                }
-              }
-            }
-          }
-        }
-      } catch (auditErr) {
-        console.warn('[Irab Stage 2 Verification Skipped]', auditErr instanceof Error ? auditErr.message : String(auditErr));
-      }
+      // Single-stage high-quota gemini-3.1-flash-lite analysis (normalized & cached below)
 
       const normalizedSentences = normalizeIrabSentences(
         Array.isArray(stage1Data.sentences) ? stage1Data.sentences : []
@@ -1878,121 +1487,148 @@ Yukarıdaki taslağı klasik Nahiv kaidelerine göre titizlikle denetle. SADECE 
       }
 
       const ai = getGenAIClient();
-      const numberedWordList = sanitizedTokens
-        .map((t) => `${t.index}: ${t.bare}`)
-        .join('\n');
 
-      const prompt = `Sen klasik Arap dili (Sarf, Nahiv, İ‘râb ve Harekeleme) alanında otorite bir müderrissin.
-Aşağıdaki harekesiz (veya kısmen harekeli) Fasîh Arapça metni BAĞLAMINA GÖRE eksiksiz ve tam doğru şekilde harekele; her bir kelime için neden o harekeyi aldığını (hem iç sarf harekesi hem de son i‘râb harekesi bakımından) anlaşılır Türkçe ile açıkla.
+      interface RawTashkeelWord {
+        index?: number;
+        correctVocalized?: string;
+        alternativeVocalized?: string;
+        pos?: 'isim' | 'fiil' | 'harf';
+        root?: string;
+        pattern?: string;
+        meaningTr?: string;
+        irabRoleTr?: string;
+        sarfNoteTr?: string;
+        explanationTr?: string;
+      }
 
-Metin:
+      const WORD_ITEM_SCHEMA = {
+        type: Type.OBJECT,
+        properties: {
+          index: { type: Type.INTEGER },
+          correctVocalized: { type: Type.STRING },
+          alternativeVocalized: { type: Type.STRING },
+          pos: { type: Type.STRING, enum: ['isim', 'fiil', 'harf'] },
+          root: { type: Type.STRING },
+          pattern: { type: Type.STRING },
+          meaningTr: { type: Type.STRING },
+          irabRoleTr: { type: Type.STRING },
+          sarfNoteTr: { type: Type.STRING },
+          explanationTr: { type: Type.STRING },
+        },
+        required: [
+          'index',
+          'correctVocalized',
+          'pos',
+          'meaningTr',
+          'irabRoleTr',
+          'sarfNoteTr',
+          'explanationTr',
+        ],
+      };
+
+      const CHUNK_SIZE = 35;
+      const tokenChunks: SanitizedTashkeelToken[][] = [];
+      for (let i = 0; i < sanitizedTokens.length; i += CHUNK_SIZE) {
+        tokenChunks.push(sanitizedTokens.slice(i, i + CHUNK_SIZE));
+      }
+
+      const chunkResults = await Promise.all(
+        tokenChunks.map(async (chunk, chunkIdx) => {
+          const isPrimaryChunk = chunkIdx === 0;
+          const numberedWordList = chunk
+            .map((t) => `${t.index}: ${t.bare}`)
+            .join('\n');
+
+          const prompt = `Sen klasik Arap dili (Sarf, Nahiv, İ‘râb ve Harekeleme) alanında otorite bir müderrissin.
+Aşağıdaki tam Fasîh Arapça metnin bağlamını dikkate alarak, belirtilen Kelime Dizini aralığındaki her bir kelimeyi eksiksiz ve tam doğru şekilde harekele; neden o harekeyi aldığını kısa, net Türkçe ile açıkla.
+
+Tam Metin (Bağlam):
 ${rawText}
 
-Kelime Dizini (DİKKAT: Çıktıdaki "words" dizisi TAM OLARAK bu ${sanitizedTokens.length} kelimeyle aynı sırada ve aynı "index" numaralarıyla birebir eşleşmelidir; hiçbir kelimeyi bölme, birleştirme veya atlama!):
+Çözümlenecek Kelime Dizini (${chunk.length} kelime — çıktıdaki "words" dizisi TAM OLARAK bu indekslerle birebir eşleşmelidir; kelime bölme, birleştirme veya atlama yapma!):
 ${numberedWordList}
 
 Kesin Kurallar:
-1. Her kelimenin "correctVocalized" alanı, o kelimenin harf iskeletini değiştirmeden TÜM iç harekelerini (fetha, kesre, damme, sükûn, şedde) ve son i‘râb harekesini (veya tenvînini) tam ve fasîh şekilde içermelidir.
-   - Örnekler: "رَجُلًا" (mansûb), "قَطُّ" (damme + şedde üzere mebnî), "تُحِسُّ" (İf‘âl bâbı muzârî), "أَحْدَثَتْ" (İf‘âl mâzî), "فَاضِلَةً" (sıfat mansûb), "مُخَالِفَيْنِ" (tesniye hâl mansûb), "التَّهَمُّمَ" (Tefa‘‘ul masdarı mansûb).
-2. Eğer klasik Arapçada aynı bağlamda birden fazla sahih okunuş varsa (ör. غُنْيَةٍ / غِنْيَةٍ), en yaygınını "correctVocalized" alanına, diğer sahih okunuşu "alternativeVocalized" alanına yaz; yoksa boş bırak.
-3. "irabRoleTr": Kelimenin cümledeki nahiv ögesini ve i‘râb hâlini kısa ve net belirt (ör: "İnne'nin ismi · Mansûb", "Mef‘ûlün bih · Mansûb", "Muzâfün ileyh · Mecrûr", "Fi‘l-i Mâzî · Fetha üzere mebnî").
-4. "sarfNoteTr": Kök (Arapça harflerle), bâb veya vezin bilgisi (ör: "ح-س-س · İf‘âl bâbı muzârî", "فَاعِلَة · İsm-i Fâil").
-5. "explanationTr": Öğrencinin o kelimeyi neden tam olarak o şekilde harekelemesi gerektiğini (âmil, i‘râb alâmeti ve sarf kalıbını birleştirerek) 1-2 açık Türkçe cümleyle izah et.
-6. "vocalizedText": Tüm metnin noktalama işaretleriyle birlikte eksiksiz tam harekeli hâli.
-7. "translationTr": Metnin akıcı ve aslına sadık Türkçe tercümesi.
-8. "grammarSummaryTr": Metinde harekeleme açısından dikkat edilmesi gereken 2-3 temel Sarf/Nahiv noktasının kısa Türkçe özeti.`;
+1. "correctVocalized": Harf iskeletini değiştirmeden TÜM iç sarf harekelerini (fetha, kesre, damme, sükûn, şedde) ve son i‘râb harekesini/tenvînini tam yaz.
+2. "alternativeVocalized": Aynı bağlamda klasik Arapçada yaygın ikinci sahih okunuş varsa yaz; yoksa boş bırak.
+3. "irabRoleTr": Kısa ve net nahiv ögesi + i‘râb hâli (ör: "İnne'nin ismi · Mansûb", "Mef‘ûlün bih · Mansûb", "Muzâfün ileyh · Mecrûr").
+4. "sarfNoteTr": Kök (Arapça harflerle), bâb veya vezin (ör: "ح-س-س · İf‘âl muzârî").
+5. "explanationTr": O kelimenin neden bu harekeyi aldığını (âmil, i‘râb alâmeti, sarf) 1 kısa Türkçe cümleyle açıkla.${
+            isPrimaryChunk
+              ? '\n6. Ayrıca tüm metin için kısa başlık ("titleTr"), akıcı Türkçe tercüme ("translationTr") ve 2-3 maddelik kısa Sarf/Nahiv özeti ("grammarSummaryTr") üret.'
+              : ''
+          }`;
 
-      const response = await withTimeout(
-        withRetry(
-          () =>
-            ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
-              contents: prompt,
-              config: {
-                thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    titleTr: { type: Type.STRING },
-                    sourceNoteTr: { type: Type.STRING },
-                    vocalizedText: { type: Type.STRING },
-                    translationTr: { type: Type.STRING },
-                    grammarSummaryTr: { type: Type.STRING },
-                    words: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          index: { type: Type.INTEGER },
-                          correctVocalized: { type: Type.STRING },
-                          alternativeVocalized: { type: Type.STRING },
-                          pos: { type: Type.STRING, enum: ['isim', 'fiil', 'harf'] },
-                          root: { type: Type.STRING },
-                          pattern: { type: Type.STRING },
-                          meaningTr: { type: Type.STRING },
-                          irabRoleTr: { type: Type.STRING },
-                          sarfNoteTr: { type: Type.STRING },
-                          explanationTr: { type: Type.STRING },
-                        },
-                        required: [
-                          'index',
-                          'correctVocalized',
-                          'pos',
-                          'meaningTr',
-                          'irabRoleTr',
-                          'sarfNoteTr',
-                          'explanationTr',
-                        ],
-                      },
-                    },
+          const responseSchema = isPrimaryChunk
+            ? {
+                type: Type.OBJECT,
+                properties: {
+                  titleTr: { type: Type.STRING },
+                  sourceNoteTr: { type: Type.STRING },
+                  translationTr: { type: Type.STRING },
+                  grammarSummaryTr: { type: Type.STRING },
+                  words: {
+                    type: Type.ARRAY,
+                    items: WORD_ITEM_SCHEMA,
                   },
-                  required: [
-                    'titleTr',
-                    'vocalizedText',
-                    'translationTr',
-                    'grammarSummaryTr',
-                    'words',
-                  ],
                 },
-              },
-            }),
-          1
-        ),
-        60000
+                required: ['titleTr', 'translationTr', 'grammarSummaryTr', 'words'],
+              }
+            : {
+                type: Type.OBJECT,
+                properties: {
+                  words: {
+                    type: Type.ARRAY,
+                    items: WORD_ITEM_SCHEMA,
+                  },
+                },
+                required: ['words'],
+              };
+
+          const response = await withRetry(
+            () =>
+              withTimeout(
+                ai.models.generateContent({
+                  model: 'gemini-3.1-flash-lite',
+                  contents: prompt,
+                  config: {
+                    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                    responseMimeType: 'application/json',
+                    responseSchema,
+                  },
+                }),
+                90000
+              ),
+            1
+          );
+
+          return safeParseJson<{
+            titleTr?: string;
+            sourceNoteTr?: string;
+            translationTr?: string;
+            grammarSummaryTr?: string;
+            words?: RawTashkeelWord[];
+          }>(response.text, {});
+        })
       );
 
-      const parsed = safeParseJson<{
-        titleTr?: string;
-        sourceNoteTr?: string;
-        vocalizedText?: string;
-        translationTr?: string;
-        grammarSummaryTr?: string;
-        words?: Array<{
-          index?: number;
-          correctVocalized?: string;
-          alternativeVocalized?: string;
-          pos?: 'isim' | 'fiil' | 'harf';
-          root?: string;
-          pattern?: string;
-          meaningTr?: string;
-          irabRoleTr?: string;
-          sarfNoteTr?: string;
-          explanationTr?: string;
-        }>;
-      }>(response.text, {});
+      const primaryMeta = chunkResults[0] || {};
+      const byIndex = new Map<number, RawTashkeelWord>();
 
-      const returnedWords = Array.isArray(parsed.words) ? parsed.words : [];
-      const byIndex = new Map<number, (typeof returnedWords)[number]>();
-      returnedWords.forEach((w, arrIdx) => {
-        const key = typeof w.index === 'number' ? w.index : arrIdx;
-        if (!byIndex.has(key)) {
-          byIndex.set(key, w);
-        }
+      chunkResults.forEach((chunkRes, chunkIdx) => {
+        const chunkTokens = tokenChunks[chunkIdx] || [];
+        const returnedWords = Array.isArray(chunkRes.words) ? chunkRes.words : [];
+        returnedWords.forEach((w, arrIdx) => {
+          const fallbackIndex = chunkTokens[arrIdx]?.index;
+          const key = typeof w.index === 'number' ? w.index : fallbackIndex;
+          if (typeof key === 'number' && !byIndex.has(key)) {
+            byIndex.set(key, w);
+          }
+        });
       });
 
       const alignedWords = sanitizedTokens.map((tok, idx) => {
-        const matched = byIndex.get(idx) || returnedWords[idx];
+        const matched = byIndex.get(idx);
         const pos =
           matched?.pos === 'fiil' || matched?.pos === 'harf' || matched?.pos === 'isim'
             ? matched.pos
@@ -2022,12 +1658,12 @@ Kesin Kurallar:
 
       const document = {
         id: `tashkeel_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-        titleTr: String(parsed.titleTr || '').trim() || 'Harekeleme Çalışması',
-        sourceNoteTr: String(parsed.sourceNoteTr || '').trim() || undefined,
+        titleTr: String(primaryMeta.titleTr || '').trim() || 'Harekeleme Çalışması',
+        sourceNoteTr: String(primaryMeta.sourceNoteTr || '').trim() || undefined,
         rawBareText: rawText,
-        vocalizedText: String(parsed.vocalizedText || '').trim() || rebuiltVocalized,
-        translationTr: String(parsed.translationTr || '').trim() || '',
-        grammarSummaryTr: String(parsed.grammarSummaryTr || '').trim() || '',
+        vocalizedText: rebuiltVocalized,
+        translationTr: String(primaryMeta.translationTr || '').trim() || '',
+        grammarSummaryTr: String(primaryMeta.grammarSummaryTr || '').trim() || '',
         words: alignedWords,
         createdAt: Date.now(),
       };
@@ -2035,6 +1671,226 @@ Kesin Kurallar:
       const responsePayload = { document };
       setCached(cacheKey, responsePayload);
       return res.json({ ...responsePayload, cached: false });
+    } catch (err) {
+      return sendApiError(res, err);
+    }
+  });
+
+  app.post('/api/word/context', async (req, res) => {
+    try {
+      const rawWord = typeof req.body?.word === 'string' ? req.body.word.trim() : '';
+      const rawSentence = typeof req.body?.sentence === 'string' ? req.body.sentence.trim() : '';
+      const rawPos =
+        req.body?.pos === 'isim' || req.body?.pos === 'fiil' || req.body?.pos === 'harf'
+          ? req.body.pos
+          : '';
+      const rawTokenIndex =
+        typeof req.body?.tokenIndex === 'number' &&
+        Number.isInteger(req.body.tokenIndex) &&
+        req.body.tokenIndex >= 0 &&
+        req.body.tokenIndex <= 200
+          ? req.body.tokenIndex
+          : -1;
+
+      if (!rawWord || rawWord.length > 120) {
+        return res.status(400).json({ error: 'Geçerli bir Arapça kelime gereklidir.' });
+      }
+      if (!rawSentence || rawSentence.length > 600) {
+        return res.status(400).json({ error: 'Bağlam cümlesi 1-600 karakter aralığında olmalıdır.' });
+      }
+
+      const cacheKey = getCacheKey('word_context_v1', {
+        word: rawWord,
+        sentence: rawSentence,
+        tokenIndex: rawTokenIndex,
+      });
+      const cached = getCached<{ context: unknown }>(cacheKey);
+      if (cached) {
+        return res.json({ ...cached, cached: true });
+      }
+
+      const ai = getGenAIClient();
+      const response = await withTimeout(
+        withRetry(
+          () =>
+            ai.models.generateContent({
+              model: 'gemini-3.1-flash-lite',
+              contents: `Aşağıdaki Fasîh Arapça cümlede seçilen kelimenin **neden bu cümlede bulunduğunu**, hangi fiile/kalıba/âmile bağlı olduğunu ve cümledeki i‘râb/hareke sebebini Türkçe olarak açıkla.
+
+Cümle: ${rawSentence}
+Seçilen Kelime: ${rawWord}${rawPos ? ` (Tür: ${rawPos})` : ''}${rawTokenIndex >= 0 ? ` (Cümledeki sırası: ${rawTokenIndex + 1}. kelime)` : ''}
+
+Kurallar:
+1. Kelime bir harf-i cer (فِي، مِنْ، إِلَى، عَلَى، عَنْ، بِـ، لِـ) veya edat ise, yalnızca tek başına sözlük anlamını tekrar etme! Özellikle ondan önceki fiil veya kalıptan dolayı gelip gelmediğini (ör. مَا رَأْيُكَ فِي, بَحَثَ عَنْ, حَصَلَ عَلَى, لَا بُدَّ مِنْ, رَغِبَ فِي/عَنْ) ve sonrasındaki ismi nasıl etkilediğini açıkça yaz.
+2. Kelime bir isim veya fiil ise, cümledeki görevini (Fâil, Mef‘ûlün bih, Mecrûr, Muzâfun ileyh, Mübtedâ, Haber vb.) ve son harekesinin neden öyle olduğunu kısa, pedagojik Türkçe ile açıkla.
+3. Kelime cümlede yerleşik bir kalıp ifadenin (deyim/tâbir) veya harf-i cerli fiilin parçasıysa hasCollocation=true yap ve collocation alanını tam harekeli doldur (ör. "مَا رَأْيُكَ فِي" veya "بَحَثَ عَنْ"). Sıradan serbest bir kelimeyse hasCollocation=false yap.
+4. Tüm Arapça örnek ve kalıpları tam harekeli yaz. Açıklamalar özlü ve doğrudan öğrenciye hitap eden net Türkçe olsun.`,
+              config: {
+                systemInstruction:
+                  'Sen Fasîh Arapça Sarf, Nahiv (İ‘râb) ve harf-i cerli fiiller/kalıp ifadeler konusunda uzman bir Türkçe Arapça öğretmenisin. Her zaman doğru harekeli Arapça ve net Türkçe açıklamalar üret.',
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    whyHereTr: {
+                      type: Type.STRING,
+                      description:
+                        'Bu kelimenin bu cümlede neden kullanıldığını anlatan 1-2 cümlelik doğrudan Türkçe açıklama',
+                    },
+                    irabRoleTr: {
+                      type: Type.STRING,
+                      description:
+                        'Cümledeki gramer / i‘râb görevi (ör. Harf-i Cer, İsm-i Mecrûr, Mef‘ûlün bih, Muzâfun ileyh)',
+                    },
+                    harakaReasonTr: {
+                      type: Type.STRING,
+                      description: 'Son harekesinin veya mebnî durumunun kısa ve net sebebi',
+                    },
+                    governorAr: {
+                      type: Type.STRING,
+                      description:
+                        'Bu kelimeyi yöneten veya kelimenin bağlı olduğu Arapça fiil/kalıp/âmil (yoksa boş string)',
+                    },
+                    governorRelationTr: {
+                      type: Type.STRING,
+                      description:
+                        'Âmil veya önceki ögeyle ilişkisinin kısa etiketi (ör. "بَحَثَ fiilinin zorunlu harf-i ceri")',
+                    },
+                    hasCollocation: {
+                      type: Type.BOOLEAN,
+                      description:
+                        'Kelime yerleşik bir kalıp ifadenin veya harf-i cerli fiilin parçasıysa true',
+                    },
+                    collocation: {
+                      type: Type.OBJECT,
+                      properties: {
+                        arabic: {
+                          type: Type.STRING,
+                          description: 'Kalıbın veya harf-i cerli fiilin tam harekeli standart biçimi',
+                        },
+                        phonetic: {
+                          type: Type.STRING,
+                          description: 'Türkçe okunuşu',
+                        },
+                        meaningTr: {
+                          type: Type.STRING,
+                          description: 'Kalıbın Türkçe anlamı',
+                        },
+                        kind: {
+                          type: Type.STRING,
+                          enum: ['kalip', 'harf_i_cer'],
+                        },
+                        pos: {
+                          type: Type.STRING,
+                          enum: ['isim', 'fiil', 'harf'],
+                        },
+                        usageTemplateTr: {
+                          type: Type.STRING,
+                          description: 'Kısa kullanım şablonu (ör. مَا رَأْيُكَ فِي + [Mecrûr İsim])',
+                        },
+                        noteTr: {
+                          type: Type.STRING,
+                          description: 'Kalıp veya harf-i cer uyumu hakkında 1 cümlelik püf noktası',
+                        },
+                        matchedWordsAr: {
+                          type: Type.ARRAY,
+                          items: { type: Type.STRING },
+                          description: 'Cümlede bu kalıbı oluşturan kelimelerin listesi',
+                        },
+                      },
+                      required: [
+                        'arabic',
+                        'phonetic',
+                        'meaningTr',
+                        'kind',
+                        'pos',
+                        'usageTemplateTr',
+                        'noteTr',
+                        'matchedWordsAr',
+                      ],
+                    },
+                  },
+                  required: [
+                    'whyHereTr',
+                    'irabRoleTr',
+                    'harakaReasonTr',
+                    'governorAr',
+                    'governorRelationTr',
+                    'hasCollocation',
+                  ],
+                },
+              },
+            }),
+          1
+        ),
+        30000
+      );
+
+      const parsed = safeParseJson<{
+        whyHereTr?: string;
+        irabRoleTr?: string;
+        harakaReasonTr?: string;
+        governorAr?: string;
+        governorRelationTr?: string;
+        hasCollocation?: boolean;
+        collocation?: {
+          arabic?: string;
+          phonetic?: string;
+          meaningTr?: string;
+          kind?: 'kalip' | 'harf_i_cer';
+          pos?: 'isim' | 'fiil' | 'harf';
+          usageTemplateTr?: string;
+          noteTr?: string;
+          matchedWordsAr?: string[];
+        };
+      }>(response.text, {});
+
+      const cleanCol =
+        parsed.hasCollocation && parsed.collocation?.arabic && parsed.collocation?.meaningTr
+          ? {
+              arabic: String(parsed.collocation.arabic).trim().slice(0, 120),
+              phonetic: String(parsed.collocation.phonetic || '').trim().slice(0, 160),
+              meaningTr: String(parsed.collocation.meaningTr).trim().slice(0, 240),
+              kind:
+                parsed.collocation.kind === 'harf_i_cer'
+                  ? ('harf_i_cer' as const)
+                  : ('kalip' as const),
+              pos:
+                parsed.collocation.pos === 'fiil' ||
+                parsed.collocation.pos === 'harf' ||
+                parsed.collocation.pos === 'isim'
+                  ? parsed.collocation.pos
+                  : ('isim' as const),
+              usageTemplateTr: String(parsed.collocation.usageTemplateTr || '').trim().slice(0, 180),
+              noteTr: String(parsed.collocation.noteTr || '').trim().slice(0, 320),
+              matchedWordsAr: Array.isArray(parsed.collocation.matchedWordsAr)
+                ? parsed.collocation.matchedWordsAr
+                    .map((w) => String(w || '').trim())
+                    .filter(Boolean)
+                    .slice(0, 6)
+                : [],
+            }
+          : null;
+
+      const contextPayload = {
+        context: {
+          source: 'ai' as const,
+          whyHereTr:
+            String(parsed.whyHereTr || '').trim() ||
+            'Bu kelime cümledeki anlam bütünlüğünü ve sözdizimi bağlantısını kurmak için yer alır.',
+          irabRoleTr: String(parsed.irabRoleTr || '').trim() || 'Cümle ögesi',
+          harakaReasonTr:
+            String(parsed.harakaReasonTr || '').trim() ||
+            'Cümledeki gramer konumuna göre harekelenmiştir.',
+          governorAr: String(parsed.governorAr || '').trim() || undefined,
+          governorRelationTr: String(parsed.governorRelationTr || '').trim() || undefined,
+          collocation: cleanCol,
+        },
+      };
+
+      setCached(cacheKey, contextPayload);
+      return res.json({ ...contextPayload, cached: false });
     } catch (err) {
       return sendApiError(res, err);
     }

@@ -14,15 +14,21 @@ import {
   EyeOff,
   FileImage,
   FileText,
+  HelpCircle,
   Keyboard,
+  Languages,
+  Lightbulb,
   ListChecks,
   Loader2,
+  Palette,
   PenTool,
   RotateCcw,
+  SkipForward,
   Sparkles,
   Trash2,
   Upload,
   Volume2,
+  Wand2,
   X,
   XCircle,
 } from 'lucide-react';
@@ -37,7 +43,7 @@ import type {
 import { analyzeTashkeelPassage, extractArabicFromFile } from '../services/aiApi';
 import { loadLocalJson, saveLocalJson } from '../services/cacheDb';
 import { speakArabic, stopSpeech } from '../services/speechService';
-import { getPosLabelTr, stripHarakat } from '../utils/arabicText';
+import { getPosColorClasses, getPosLabelTr, stripHarakat } from '../utils/arabicText';
 import {
   compareVocalizedWord,
   composeWordFromSlots,
@@ -211,6 +217,18 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
   const [autoAdvanceLetter, setAutoAdvanceLetter] = useState(true);
   const [showDirectInput, setShowDirectInput] = useState(false);
 
+  // Study aids & progressive hint state during practice
+  const [hintDoc, setHintDoc] = useState<TashkeelAnalysisDocument | null>(null);
+  const [isLoadingHints, setIsLoadingHints] = useState(false);
+  const [wordHintLevel, setWordHintLevel] = useState<Record<number, number>>({});
+  const [wordSpotCheck, setWordSpotCheck] = useState<
+    Record<number, { status: TashkeelWordStatus; detailTr: string }>
+  >({});
+  const [showTranslationHint, setShowTranslationHint] = useState(false);
+  const [showPosColors, setShowPosColors] = useState(false);
+  const [showGrammarGuide, setShowGrammarGuide] = useState(false);
+  const [hintsUsedCount, setHintsUsedCount] = useState(0);
+
   // Review / verification state
   const [isChecking, setIsChecking] = useState(false);
   const [analysisDoc, setAnalysisDoc] = useState<TashkeelAnalysisDocument | null>(null);
@@ -335,6 +353,12 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
       activeMode === 'ending' ? Math.max(0, getGrammaticalEndingIndex(firstSlots)) : 0
     );
     setAnalysisDoc(preloadedAnalysis || null);
+    setHintDoc(preloadedAnalysis || null);
+    setWordHintLevel({});
+    setWordSpotCheck({});
+    setShowTranslationHint(false);
+    setShowPosColors(false);
+    setHintsUsedCount(0);
     setStage(preloadedAnalysis ? 'review' : 'practice');
     setReviewSubView('compare');
     setListFilter('all');
@@ -433,6 +457,12 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
       copy[selectedWordIdx] = composed;
       return copy;
     });
+    setWordSpotCheck((prev) => {
+      if (!prev[selectedWordIdx]) return prev;
+      const copy = { ...prev };
+      delete copy[selectedWordIdx];
+      return copy;
+    });
 
     // Auto-advance after applying a vowel mark (not shadda toggle, since user usually adds a vowel after shadda)
     if (!isShadda && char !== '' && autoAdvanceLetter) {
@@ -457,6 +487,12 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
       copy[selectedWordIdx] = bare;
       return copy;
     });
+    setWordSpotCheck((prev) => {
+      if (!prev[selectedWordIdx]) return prev;
+      const copy = { ...prev };
+      delete copy[selectedWordIdx];
+      return copy;
+    });
     const slots = splitWordIntoLetterSlots(bare);
     setSelectedLetterIdx(
       practiceMode === 'ending' ? Math.max(0, getGrammaticalEndingIndex(slots)) : 0
@@ -470,6 +506,180 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
     setSelectedLetterIdx(
       practiceMode === 'ending' ? Math.max(0, getGrammaticalEndingIndex(slots)) : 0
     );
+  };
+
+  const handleJumpNextBlank = () => {
+    if (tokens.length === 0) return;
+    for (let offset = 1; offset <= tokens.length; offset++) {
+      const candidate = (selectedWordIdx + offset) % tokens.length;
+      if (!hasAnyHaraka(userWords[candidate] ?? '')) {
+        handleSelectWord(candidate);
+        return;
+      }
+    }
+  };
+
+  const ensureHintDocument = async (): Promise<TashkeelAnalysisDocument | null> => {
+    if (hintDoc && hintDoc.words.length === tokens.length) {
+      return hintDoc;
+    }
+    if (analysisDoc && analysisDoc.words.length === tokens.length) {
+      setHintDoc(analysisDoc);
+      return analysisDoc;
+    }
+    if (tokens.length === 0) return null;
+
+    setIsLoadingHints(true);
+    setErrorMsg(null);
+    try {
+      const payloadTokens = tokens.map((t) => ({
+        index: t.index,
+        bare: t.bare,
+        punctuationBefore: t.punctuationBefore,
+        punctuationAfter: t.punctuationAfter,
+      }));
+      const doc = await analyzeTashkeelPassage(sessionRawText, payloadTokens);
+      setHintDoc(doc);
+      return doc;
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'İpucu verileri hazırlanırken bir hata oluştu.'
+      );
+      return null;
+    } finally {
+      setIsLoadingHints(false);
+    }
+  };
+
+  const handleToggleTranslationHint = async () => {
+    if (showTranslationHint) {
+      setShowTranslationHint(false);
+      return;
+    }
+    const doc = await ensureHintDocument();
+    if (doc) {
+      setShowTranslationHint(true);
+    }
+  };
+
+  const handleTogglePosColors = async () => {
+    if (showPosColors) {
+      setShowPosColors(false);
+      return;
+    }
+    const doc = await ensureHintDocument();
+    if (doc) {
+      setShowPosColors(true);
+    }
+  };
+
+  const handleRevealNextHintLevel = async () => {
+    const doc = await ensureHintDocument();
+    if (!doc) return;
+    const currentLvl = wordHintLevel[selectedWordIdx] ?? 0;
+    const nextLvl = Math.min(2, currentLvl + 1);
+    if (nextLvl > currentLvl) {
+      setWordHintLevel((prev) => ({ ...prev, [selectedWordIdx]: nextLvl }));
+      setHintsUsedCount((c) => c + 1);
+    }
+  };
+
+  const handleRevealSelectedLetterHint = async () => {
+    const doc = await ensureHintDocument();
+    const targetWordInfo = doc?.words[selectedWordIdx];
+    if (!targetWordInfo) return;
+
+    const correctSlots = splitWordIntoLetterSlots(targetWordInfo.correctVocalized);
+    const userSlots = splitWordIntoLetterSlots(currentUserWord);
+    if (correctSlots.length === 0 || userSlots.length === 0) return;
+
+    const targetIdx = Math.min(
+      Math.max(0, selectedLetterIdx),
+      Math.min(correctSlots.length, userSlots.length) - 1
+    );
+    const nextSlots = userSlots.map((s) => ({ ...s }));
+    nextSlots[targetIdx] = {
+      base: nextSlots[targetIdx].base,
+      shadda: correctSlots[targetIdx].shadda,
+      vowel: correctSlots[targetIdx].vowel,
+    };
+
+    const composed = composeWordFromSlots(nextSlots);
+    setUserWords((prev) => {
+      const copy = [...prev];
+      copy[selectedWordIdx] = composed;
+      return copy;
+    });
+    setHintsUsedCount((c) => c + 1);
+
+    if (autoAdvanceLetter && practiceMode === 'full' && targetIdx + 1 < nextSlots.length) {
+      setSelectedLetterIdx(targetIdx + 1);
+    }
+  };
+
+  const handleRevealWholeWordHint = async () => {
+    const doc = await ensureHintDocument();
+    const targetWordInfo = doc?.words[selectedWordIdx];
+    if (!targetWordInfo) return;
+
+    setUserWords((prev) => {
+      const copy = [...prev];
+      copy[selectedWordIdx] = targetWordInfo.correctVocalized;
+      return copy;
+    });
+    setWordHintLevel((prev) => ({ ...prev, [selectedWordIdx]: 2 }));
+    setWordSpotCheck((prev) => ({
+      ...prev,
+      [selectedWordIdx]: {
+        status: 'correct',
+        detailTr: 'Doğru hareke uygulandı.',
+      },
+    }));
+    setHintsUsedCount((c) => c + 1);
+  };
+
+  const handleSpotCheckCurrentWord = async () => {
+    const doc = await ensureHintDocument();
+    const targetWordInfo = doc?.words[selectedWordIdx];
+    if (!targetWordInfo) return;
+
+    const result = compareVocalizedWord(
+      currentUserWord,
+      targetWordInfo.correctVocalized,
+      practiceMode,
+      targetWordInfo.alternativeVocalized
+    );
+
+    let detailTr = '';
+    if (result.status === 'correct') {
+      detailTr = 'Harika! Bu kelimenin harekesi doğru.';
+    } else if (result.status === 'skipped') {
+      detailTr = 'Önce bu kelimeye en az bir hareke ekleyin.';
+    } else {
+      const endingDiff = result.letterDiffs.find((d) => d.isEndingLetter);
+      const internalWrong = result.letterDiffs.some((d) => !d.isEndingLetter && !d.match);
+      if (endingDiff && !endingDiff.match && !internalWrong) {
+        detailTr = 'İç harekeler doğru, yalnızca son i‘râb harekesini tekrar kontrol et.';
+      } else if (endingDiff && endingDiff.match && internalWrong) {
+        detailTr = 'Son i‘râb harekesi doğru; kelime içi sarf harekelerine tekrar bak.';
+      } else {
+        detailTr = 'Harekeleme henüz tam uyuşmuyor; İpucu Al ile adım adım destek alabilirsin.';
+      }
+    }
+
+    setWordSpotCheck((prev) => ({
+      ...prev,
+      [selectedWordIdx]: { status: result.status, detailTr },
+    }));
+  };
+
+  /**
+   * Masks any exact vocalized quote of the target word inside an explanation hint
+   * so level-2 hints stay genuine clues without giving away the vocalized spelling.
+   */
+  const sanitizeHintExplanation = (explanation: string, vocalizedWord: string, bareWord: string) => {
+    if (!explanation || !vocalizedWord) return explanation;
+    return explanation.split(vocalizedWord).join(bareWord);
   };
 
   // Keyboard shortcuts during practice mode (when not typing in an input/textarea)
@@ -543,13 +753,17 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
     setErrorMsg(null);
     setIsChecking(true);
     try {
-      const payloadTokens = tokens.map((t) => ({
-        index: t.index,
-        bare: t.bare,
-        punctuationBefore: t.punctuationBefore,
-        punctuationAfter: t.punctuationAfter,
-      }));
-      const doc = await analyzeTashkeelPassage(sessionRawText, payloadTokens);
+      let doc = hintDoc && hintDoc.words.length === tokens.length ? hintDoc : null;
+      if (!doc) {
+        const payloadTokens = tokens.map((t) => ({
+          index: t.index,
+          bare: t.bare,
+          punctuationBefore: t.punctuationBefore,
+          punctuationAfter: t.punctuationAfter,
+        }));
+        doc = await analyzeTashkeelPassage(sessionRawText, payloadTokens);
+        setHintDoc(doc);
+      }
       setAnalysisDoc(doc);
       setStage('review');
       setReviewSubView('compare');
@@ -610,6 +824,7 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
     });
     const firstMistakeIdx = comparisons.findIndex((c) => c.status !== 'correct');
     setUserWords(nextWords);
+    setWordSpotCheck({});
     setStage('practice');
     setSelectedWordIdx(firstMistakeIdx >= 0 ? firstMistakeIdx : 0);
     scrollToElement(workbenchRef.current);
@@ -617,6 +832,9 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
 
   const handleRetryAllFromScratch = () => {
     setUserWords(tokens.map((t) => t.bare));
+    setWordSpotCheck({});
+    setWordHintLevel({});
+    setHintsUsedCount(0);
     setStage('practice');
     setSelectedWordIdx(0);
     setSelectedLetterIdx(0);
@@ -1187,6 +1405,12 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
                 <span>
                   {vocalizedWordCount} / {tokens.length} kelime harekelendi
                 </span>
+                {hintsUsedCount > 0 && (
+                  <>
+                    <span aria-hidden="true"> · </span>
+                    <span>{hintsUsedCount} ipucu kullanıldı</span>
+                  </>
+                )}
               </div>
             </div>
 
@@ -1233,6 +1457,173 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
             </div>
           </div>
 
+          {/* Study Aids Strip (Translation Peek, POS Color Clues, Quick Grammar Guide) */}
+          <div className="px-4 sm:px-6 py-2.5 bg-slate-50/70 dark:bg-slate-950/40 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400 mr-1">
+                Yardımcılar:
+              </span>
+
+              <button
+                type="button"
+                disabled={isLoadingHints}
+                onClick={handleToggleTranslationHint}
+                className={`min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+                  showTranslationHint
+                    ? 'border-teal-600 bg-teal-50 text-teal-800 dark:bg-teal-950/50 dark:text-teal-300 dark:border-teal-500'
+                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                {isLoadingHints && !hintDoc ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Languages className="w-3.5 h-3.5" />
+                )}
+                <span>{showTranslationHint ? 'Tercümeyi Gizle' : 'Tercüme İpucu'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isLoadingHints}
+                onClick={handleTogglePosColors}
+                className={`min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+                  showPosColors
+                    ? 'border-teal-600 bg-teal-50 text-teal-800 dark:bg-teal-950/50 dark:text-teal-300 dark:border-teal-500'
+                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Palette className="w-3.5 h-3.5" />
+                <span>{showPosColors ? 'Tür Renkleri Açık' : 'İsim · Fiil · Harf Renkleri'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowGrammarGuide((v) => !v)}
+                className={`min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  showGrammarGuide
+                    ? 'border-teal-600 bg-teal-50 text-teal-800 dark:bg-teal-950/50 dark:text-teal-300 dark:border-teal-500'
+                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                }`}
+              >
+                <HelpCircle className="w-3.5 h-3.5" />
+                <span>Hızlı Hareke Rehberi</span>
+              </button>
+            </div>
+
+            {showPosColors && (
+              <div className="flex items-center gap-3 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                <span className="text-sky-700 dark:text-sky-300">İsim</span>
+                <span aria-hidden="true">·</span>
+                <span className="text-emerald-700 dark:text-emerald-300">Fiil</span>
+                <span aria-hidden="true">·</span>
+                <span className="text-amber-700 dark:text-amber-300">Harf / Edat</span>
+              </div>
+            )}
+          </div>
+
+          {/* Collapsible Context Translation Hint */}
+          {showTranslationHint && hintDoc?.translationTr && (
+            <div className="px-5 py-3 bg-teal-50/40 dark:bg-teal-950/20 border-b border-teal-200/60 dark:border-teal-900/50 flex items-start justify-between gap-3">
+              <div className="space-y-0.5">
+                <div className="text-[11px] font-semibold text-teal-800 dark:text-teal-300">
+                  Bağlam İçin Türkçe Tercüme
+                </div>
+                <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+                  {hintDoc.translationTr}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTranslationHint(false)}
+                className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer shrink-0"
+                aria-label="Tercüme ipucunu kapat"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Collapsible Quick Offline Arabic Vocalization & Irab Cheat Sheet */}
+          {showGrammarGuide && (
+            <div className="px-5 py-4 bg-slate-50/80 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                  Hızlı Harekeleme &amp; İ‘râb Rehberi
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setShowGrammarGuide(false)}
+                  className="min-h-[30px] min-w-[30px] inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                  aria-label="Rehberi kapat"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                <div className="space-y-1.5">
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    1. Son Hareke (İ‘râb Hâlleri)
+                  </div>
+                  <p>
+                    <strong className="text-emerald-700 dark:text-emerald-400">Merfû‘ (ـُ / ـٌ):</strong>{' '}
+                    Fâil (özne), Mübtedâ, Haber ve muzârî fiilin yalın hâli.
+                  </p>
+                  <p>
+                    <strong className="text-amber-700 dark:text-amber-400">Mansûb (ـَ / ـً):</strong>{' '}
+                    Mef‘ûlün bih (nesne), Hâl, Zarf, İnne’nin ismi, Kâne’nin haberi.
+                  </p>
+                  <p>
+                    <strong className="text-sky-700 dark:text-sky-400">Mecrûr (ـِ / ـٍ):</strong>{' '}
+                    Harf-i cerden sonraki isim ve Muzâfün ileyh (tamlayan).
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    2. En Sık Âmiller &amp; Edatlar
+                  </div>
+                  <p>
+                    <span dir="rtl" className={`${fontClass} text-base font-bold`}>
+                      فِي، مِنْ، إِلَى، عَلَى، عَنْ، بِـ، لِـ
+                    </span>{' '}
+                    → kendisinden gelen ismi <strong>mecrûr (kesre)</strong> yapar.
+                  </p>
+                  <p>
+                    <span dir="rtl" className={`${fontClass} text-base font-bold`}>
+                      إِنَّ / أَنَّ
+                    </span>{' '}
+                    → ismini <strong>mansûb (fetha)</strong>, haberini merfû‘ yapar.
+                  </p>
+                  <p>
+                    <span dir="rtl" className={`${fontClass} text-base font-bold`}>
+                      كَانَ / كَانَتْ
+                    </span>{' '}
+                    → ismini merfû‘, haberini <strong>mansûb</strong> yapar.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    3. Tenvîn, Takı ve Bitişik Zamir
+                  </div>
+                  <p>
+                    <strong>الـ</strong> takılı isim veya <strong>Muzâf</strong> (tamlanan) asla tenvîn almaz (tek hareke alır).
+                  </p>
+                  <p>
+                    Sıfat, mevsûfuna i‘râb bakımından uyar (ör. mansûb isim + mansûb sıfat:{' '}
+                    <span dir="rtl" className={`${fontClass} text-base font-bold`}>
+                      حَرَكَةً فَاضِلَةً
+                    </span>
+                    ).
+                  </p>
+                  <p>
+                    Bitişik zamirden (<strong>ـهُ، ـهَا، ـكَ</strong>) önceki harf kelimenin gerçek i‘râb harekesini taşır.
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
           {showSourceImage && uploadedPreviewUrl && (
             <div className="px-5 py-3 bg-slate-50/70 dark:bg-slate-950/40 border-b border-slate-100 dark:border-slate-800">
               <img
@@ -1263,6 +1654,10 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
                   const uWord = userWords[idx] ?? tok.bare;
                   const isSelected = idx === selectedWordIdx;
                   const isEdited = hasAnyHaraka(uWord);
+                  const spot = wordSpotCheck[idx];
+                  const posHint = showPosColors ? hintDoc?.words[idx]?.pos : undefined;
+                  const posColorClass = posHint ? getPosColorClasses(posHint, true) : '';
+
                   return (
                     <React.Fragment key={`tok_${idx}`}>
                       <button
@@ -1270,10 +1665,16 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
                         onClick={() => handleSelectWord(idx)}
                         className={`inline-flex items-baseline rounded-xl px-2 py-1 transition-all cursor-pointer ${fontClass} ${sizeClass} ${
                           isSelected
-                            ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-900 dark:text-teal-200 ring-2 ring-teal-600 dark:ring-teal-400'
-                            : isEdited
-                              ? 'text-slate-900 dark:text-slate-100 border-b-2 border-teal-500/70 hover:bg-slate-50 dark:hover:bg-slate-800/60'
-                              : 'text-slate-700 dark:text-slate-300 border-b-2 border-transparent hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                            ? `bg-teal-50 dark:bg-teal-950/50 ring-2 ring-teal-600 dark:ring-teal-400 ${
+                                posColorClass || 'text-teal-900 dark:text-teal-200'
+                              }`
+                            : spot?.status === 'correct'
+                              ? 'text-emerald-800 dark:text-emerald-300 border-b-2 border-emerald-500/80 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                              : spot && (spot.status === 'wrong' || spot.status === 'partial')
+                                ? 'text-rose-800 dark:text-rose-300 border-b-2 border-rose-500/80 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                                : isEdited
+                                  ? `${posColorClass || 'text-slate-900 dark:text-slate-100'} border-b-2 border-teal-500/70 hover:bg-slate-50 dark:hover:bg-slate-800/60`
+                                  : `${posColorClass || 'text-slate-700 dark:text-slate-300'} border-b-2 border-transparent hover:bg-slate-50 dark:hover:bg-slate-800/60`
                         }`}
                       >
                         {tok.punctuationBefore && (
@@ -1292,25 +1693,35 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
 
               {/* Word Navigation Footer */}
               <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     disabled={selectedWordIdx <= 0}
                     onClick={() => handleSelectWord(selectedWordIdx - 1)}
-                    className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors cursor-pointer"
+                    className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
                   >
                     <ChevronRight className="w-4 h-4" />
-                    <span>Önceki Kelime</span>
+                    <span>Önceki</span>
                   </button>
                   <button
                     type="button"
                     disabled={selectedWordIdx >= tokens.length - 1}
                     onClick={() => handleSelectWord(selectedWordIdx + 1)}
-                    className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors cursor-pointer"
+                    className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
                   >
-                    <span>Sonraki Kelime</span>
+                    <span>Sonraki</span>
                     <ChevronLeft className="w-4 h-4" />
                   </button>
+                  {vocalizedWordCount < tokens.length && (
+                    <button
+                      type="button"
+                      onClick={handleJumpNextBlank}
+                      className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 text-xs font-semibold text-teal-700 dark:text-teal-300 hover:bg-teal-50/50 dark:hover:bg-teal-950/30 transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <SkipForward className="w-3.5 h-3.5" />
+                      <span>Sonraki Boş</span>
+                    </button>
+                  )}
                 </div>
 
                 <span className="text-[11px] text-slate-400 dark:text-slate-500">
@@ -1319,7 +1730,7 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
               </div>
             </section>
 
-            {/* ZONE B: Tactile Letter-by-Letter Diacritic Pad */}
+            {/* ZONE B: Tactile Letter-by-Letter Diacritic Pad + Progressive Word Hints */}
             <aside className="lg:col-span-5 p-5 sm:p-6 bg-slate-50/40 dark:bg-slate-950/30 space-y-5">
               <div className="flex items-center justify-between gap-2">
                 <div>
@@ -1338,12 +1749,12 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
                   className="min-h-[36px] inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-rose-600 transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <Eraser className="w-3.5 h-3.5" />
-                  <span>Kelimeyi Temizle</span>
+                  <span>Temizle</span>
                 </button>
               </div>
 
               {/* Large Live Preview of Active Word */}
-              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 text-center">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 text-center space-y-2">
                 <div
                   dir="rtl"
                   lang="ar"
@@ -1351,6 +1762,26 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
                 >
                   {currentUserWord}
                 </div>
+
+                {/* Instant Word Spot-Check Feedback */}
+                {wordSpotCheck[selectedWordIdx] && (
+                  <div
+                    className={`text-xs font-medium flex items-center justify-center gap-1.5 pt-1 ${
+                      wordSpotCheck[selectedWordIdx].status === 'correct'
+                        ? 'text-emerald-700 dark:text-emerald-300'
+                        : wordSpotCheck[selectedWordIdx].status === 'skipped'
+                          ? 'text-slate-500 dark:text-slate-400'
+                          : 'text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    {wordSpotCheck[selectedWordIdx].status === 'correct' ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>{wordSpotCheck[selectedWordIdx].detailTr}</span>
+                  </div>
+                )}
               </div>
 
               {/* Letter-by-Letter Tile Selector (RTL) */}
@@ -1442,7 +1873,17 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
                     className="min-h-[40px] flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                   >
                     <X className="w-3.5 h-3.5" />
-                    <span>Harf Harekesini Sil</span>
+                    <span>Harfi Temizle</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isLoadingHints}
+                    onClick={handleSpotCheckCurrentWord}
+                    className="min-h-[40px] flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-teal-200 dark:border-teal-800 bg-teal-50/70 dark:bg-teal-950/30 px-3 text-xs font-semibold text-teal-800 dark:text-teal-300 hover:bg-teal-100/70 dark:hover:bg-teal-950/50 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Kelimeyi Dene</span>
                   </button>
 
                   <button
@@ -1453,9 +1894,9 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
                         ? 'border-teal-600 bg-teal-50 text-teal-800 dark:bg-teal-950/50 dark:text-teal-300'
                         : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
                     }`}
+                    title="Doğrudan klavyeyle yaz"
                   >
                     <Keyboard className="w-3.5 h-3.5" />
-                    <span>Klavye</span>
                   </button>
                 </div>
 
@@ -1477,6 +1918,99 @@ export const TashkeelPracticeView: React.FC<TashkeelPracticeViewProps> = ({
                       className={`w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 text-center ${fontClass} text-2xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600`}
                       aria-label="Seçili kelimeyi klavye ile doğrudan düzenle"
                     />
+                  </div>
+                )}
+              </div>
+
+              {/* Progressive Word Hint Deck (3-Step Guided Support) */}
+              <div className="pt-4 border-t border-slate-200/80 dark:border-slate-800 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-200">
+                    <Lightbulb className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                    <span>Kelime İpucu (Kademeli)</span>
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    {(wordHintLevel[selectedWordIdx] ?? 0)} / 2 ipucu açıldı
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isLoadingHints || (wordHintLevel[selectedWordIdx] ?? 0) >= 2}
+                    onClick={handleRevealNextHintLevel}
+                    className="min-h-[38px] flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-300/80 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 px-3 text-xs font-semibold text-amber-900 dark:text-amber-300 hover:bg-amber-100/70 dark:hover:bg-amber-950/50 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    {isLoadingHints ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Lightbulb className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {(wordHintLevel[selectedWordIdx] ?? 0) === 0
+                        ? '1. İpucu: Anlam & Sarf'
+                        : (wordHintLevel[selectedWordIdx] ?? 0) === 1
+                          ? '2. İpucu: İ‘râb & Sebep'
+                          : 'Tüm İpuçları Açık'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isLoadingHints}
+                    onClick={handleRevealSelectedLetterHint}
+                    className="min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+                    title="Yalnızca seçili harfin doğru harekesini yerleştirir"
+                  >
+                    <Wand2 className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                    <span>Harfi Göster</span>
+                  </button>
+                </div>
+
+                {/* Revealed Progressive Hint Content */}
+                {hintDoc?.words[selectedWordIdx] && (wordHintLevel[selectedWordIdx] ?? 0) >= 1 && (
+                  <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/50 bg-white dark:bg-slate-900 p-3.5 space-y-2.5 text-xs">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">Anlam &amp; Tür</div>
+                        <div className="mt-0.5 font-semibold text-slate-900 dark:text-slate-100">
+                          {hintDoc.words[selectedWordIdx].meaningTr}{' '}
+                          <span className="font-normal text-slate-500 dark:text-slate-400">
+                            · {getPosLabelTr(hintDoc.words[selectedWordIdx].pos)}
+                          </span>
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">Sarf &amp; Kalıp</div>
+                        <div className="mt-0.5 font-medium text-slate-800 dark:text-slate-200">
+                          {hintDoc.words[selectedWordIdx].sarfNoteTr}
+                        </div>
+                      </div>
+                    </div>
+
+                    {(wordHintLevel[selectedWordIdx] ?? 0) >= 2 && (
+                      <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
+                        <div className="font-semibold text-teal-800 dark:text-teal-300">
+                          İ‘râb Ögesi: {hintDoc.words[selectedWordIdx].irabRoleTr}
+                        </div>
+                        <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                          {sanitizeHintExplanation(
+                            hintDoc.words[selectedWordIdx].explanationTr,
+                            hintDoc.words[selectedWordIdx].correctVocalized,
+                            hintDoc.words[selectedWordIdx].bare
+                          )}
+                        </p>
+                        <div className="pt-1 flex justify-end">
+                          <button
+                            type="button"
+                            onClick={handleRevealWholeWordHint}
+                            className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                          >
+                            Bu kelimenin tüm harekelerini doldur →
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

@@ -17,6 +17,7 @@ import type {
   CEFRLevel,
   ClassicalBookId,
   ClassicalTrack,
+  DetectedCollocation,
   DialogueTopic,
   LeveledStory,
   SentenceExercise,
@@ -178,6 +179,8 @@ export default function App() {
   // Word Inspector state ("Lügat & Kök Penceresi")
   const [inspectedToken, setInspectedToken] = useState<ArabicToken | null>(null);
   const [inspectedContext, setInspectedContext] = useState<string>('');
+  const [inspectedTokenIndex, setInspectedTokenIndex] = useState<number | null>(null);
+  const [inspectedSentenceTokens, setInspectedSentenceTokens] = useState<ArabicToken[]>([]);
   const [isInspecting, setIsInspecting] = useState(false);
   const inspectTokenReqRef = useRef(0);
 
@@ -466,9 +469,16 @@ export default function App() {
   );
 
   const handleSelectToken = useCallback(
-    async (token: ArabicToken, contextSentence: string) => {
+    async (
+      token: ArabicToken,
+      contextSentence: string,
+      tokenIndex?: number,
+      sentenceTokens?: ArabicToken[]
+    ) => {
       const reqId = ++inspectTokenReqRef.current;
       setInspectedContext(contextSentence);
+      setInspectedTokenIndex(typeof tokenIndex === 'number' ? tokenIndex : null);
+      setInspectedSentenceTokens(Array.isArray(sentenceTokens) ? sentenceTokens : []);
       const isPlaceholderToken =
         !token.root ||
         (token.pos === 'fiil' && token.root === '-') ||
@@ -518,6 +528,62 @@ export default function App() {
     if (!token) return false;
     const id = normalizeArabicWordId(token.surface);
     return vocabulary.some((v) => v.id === id);
+  };
+
+  const isCollocationSaved = (arabic: string) => {
+    if (!arabic.trim()) return false;
+    const id = normalizeArabicWordId(arabic);
+    return vocabulary.some((v) => v.id === id);
+  };
+
+  const handleToggleSaveCollocation = async (
+    collocation: DetectedCollocation,
+    contextSentence: string
+  ) => {
+    const cleanArabic = collocation.arabic.trim().slice(0, 120);
+    if (!cleanArabic) return;
+    const id = normalizeArabicWordId(cleanArabic);
+    const exists = vocabulary.some((v) => v.id === id);
+
+    if (exists) {
+      setVocabulary((prev) => prev.filter((v) => v.id !== id));
+      if (user) {
+        try {
+          await deleteVocabularyCard(user.uid, id);
+        } catch (err) {
+          console.error('Firestore deleteVocabularyCard (collocation) error:', err);
+        }
+      }
+      return;
+    }
+
+    const newCard: VocabularyCard = {
+      id,
+      ownerId: user?.uid || 'local',
+      arabic: cleanArabic,
+      arabicBare: stripHarakat(cleanArabic).slice(0, 120) || cleanArabic,
+      phonetic: (collocation.phonetic || '').trim().slice(0, 160),
+      root: '-',
+      pattern: collocation.kind === 'harf_i_cer' ? 'Harf-i Cerli Fiil' : 'Kalıp İfade',
+      pos: collocation.pos,
+      attachedPronoun: '',
+      meaningTr: (collocation.meaningTr || 'Kalıp ifade').trim().slice(0, 240),
+      exampleSentence: (contextSentence || '').trim().slice(0, 400),
+      easeFactor: 2.5,
+      intervalDays: 0,
+      repetitions: 0,
+      nextReviewAt: Date.now(),
+      lastReviewedAt: 0,
+    };
+
+    setVocabulary((prev) => [newCard, ...prev]);
+    if (user) {
+      try {
+        await createVocabularyCard(user.uid, newCard);
+      } catch (err) {
+        console.error('Firestore createVocabularyCard (collocation) error:', err);
+      }
+    }
   };
 
   const handleToggleSaveWord = async (token: ArabicToken, contextSentence: string) => {
@@ -1102,15 +1168,21 @@ export default function App() {
       <WordInspectorSheet
         token={inspectedToken}
         contextSentence={inspectedContext}
+        tokenIndex={inspectedTokenIndex}
+        sentenceTokens={inspectedSentenceTokens}
         isLoading={isInspecting}
         isSaved={isTokenSaved(inspectedToken)}
+        isCollocationSaved={isCollocationSaved}
         settings={settings}
         onClose={() => {
           inspectTokenReqRef.current += 1;
           setInspectedToken(null);
+          setInspectedTokenIndex(null);
+          setInspectedSentenceTokens([]);
           setIsInspecting(false);
         }}
         onToggleSave={handleToggleSaveWord}
+        onToggleSaveCollocation={handleToggleSaveCollocation}
       />
 
       {/* Hesap Eşitleme & Ayarlar Modalı */}

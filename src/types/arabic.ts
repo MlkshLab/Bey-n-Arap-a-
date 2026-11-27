@@ -411,6 +411,31 @@ export interface TashkeelArchiveItem {
   analysis?: TashkeelAnalysisDocument;
 }
 
+export type CollocationKind = 'kalip' | 'harf_i_cer';
+
+export interface DetectedCollocation {
+  id: string;
+  arabic: string;
+  phonetic: string;
+  meaningTr: string;
+  kind: CollocationKind;
+  pos: PartOfSpeech;
+  usageTemplateTr: string;
+  noteTr: string;
+  matchedTokenIndices: number[];
+}
+
+export interface WordContextExplanation {
+  source: 'local' | 'ai';
+  whyHereTr: string;
+  irabRoleTr: string;
+  harakaReasonTr: string;
+  governorAr?: string;
+  governorRelationTr?: string;
+  collocation?: DetectedCollocation | null;
+}
+
+
 
 
 

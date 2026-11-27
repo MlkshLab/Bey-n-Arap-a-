@@ -1,16 +1,27 @@
-import React, { useRef } from 'react';
-import type { ArabicSentence, ArabicToken, AppSettings } from '../types/arabic';
+import React, { useMemo, useRef, useState } from 'react';
+import type {
+  ArabicSentence,
+  ArabicToken,
+  AppSettings,
+  DetectedCollocation,
+} from '../types/arabic';
 import {
   getPosColorClasses,
   getPosUnderlineClasses,
   stripHarakat,
 } from '../utils/arabicText';
+import { detectSentenceCollocations } from '../data/collocationEngine';
 
 interface ArabicTokenViewProps {
   sentence: ArabicSentence | { id: string; arabic: string; tokens: ArabicToken[] };
   settings: AppSettings;
   selectedTokenId?: string | null;
-  onSelectToken: (token: ArabicToken, contextSentence: string) => void;
+  onSelectToken: (
+    token: ArabicToken,
+    contextSentence: string,
+    tokenIndex?: number,
+    sentenceTokens?: ArabicToken[]
+  ) => void;
 }
 
 export const ArabicTokenView: React.FC<ArabicTokenViewProps> = ({
@@ -20,6 +31,7 @@ export const ArabicTokenView: React.FC<ArabicTokenViewProps> = ({
   onSelectToken,
 }) => {
   const longPressTimer = useRef<number | null>(null);
+  const [hoveredCollocationId, setHoveredCollocationId] = useState<string | null>(null);
 
   const fontClass =
     settings.arabicFont === 'amiri' ? 'font-arabic-amiri' : 'font-arabic-scheherazade';
@@ -33,9 +45,20 @@ export const ArabicTokenView: React.FC<ArabicTokenViewProps> = ({
 
   const formatText = (txt: string) => (settings.showHarakat ? txt : stripHarakat(txt));
 
-  const handleTouchStart = (token: ArabicToken) => {
+  const collocationByTokenIndex = useMemo(() => {
+    const matches = detectSentenceCollocations(sentence.tokens);
+    const map = new Map<number, DetectedCollocation>();
+    for (const col of matches) {
+      for (const idx of col.matchedTokenIndices) {
+        map.set(idx, col);
+      }
+    }
+    return map;
+  }, [sentence.tokens]);
+
+  const handleTouchStart = (token: ArabicToken, index: number) => {
     longPressTimer.current = window.setTimeout(() => {
-      onSelectToken(token, sentence.arabic);
+      onSelectToken(token, sentence.arabic, index, sentence.tokens);
     }, 360);
   };
 
@@ -56,6 +79,10 @@ export const ArabicTokenView: React.FC<ArabicTokenViewProps> = ({
         const isSelected = selectedTokenId === token.id;
         const posColor = getPosColorClasses(token.pos, settings.showColorCoding);
         const posUnderline = getPosUnderlineClasses(token.pos, settings.showColorCoding);
+        const collocation = collocationByTokenIndex.get(index) || null;
+        const isCollocationActive = Boolean(
+          collocation && hoveredCollocationId === collocation.id
+        );
 
         const hasPronoun =
           Boolean(token.attachedPronoun && token.attachedPronoun.trim().length > 0) &&
@@ -65,19 +92,44 @@ export const ArabicTokenView: React.FC<ArabicTokenViewProps> = ({
         const stemText = hasPronoun ? formatText(token.stem) : formatText(token.surface);
         const pronounText = hasPronoun ? formatText(token.attachedPronoun!) : '';
 
+        const tooltipParts = [`${token.meaningTr} (${token.phonetic})`];
+        if (collocation) {
+          const kindLabel =
+            collocation.kind === 'harf_i_cer' ? 'Harf-i Cerli Fiil' : 'Kalıp İfade';
+          tooltipParts.push(`${kindLabel}: ${collocation.arabic} — ${collocation.meaningTr}`);
+        }
+
         return (
           <button
             key={`${token.id}-${index}`}
             type="button"
-            onClick={() => onSelectToken(token, sentence.arabic)}
-            onTouchStart={() => handleTouchStart(token)}
+            onClick={() => onSelectToken(token, sentence.arabic, index, sentence.tokens)}
+            onMouseEnter={() => {
+              if (collocation) setHoveredCollocationId(collocation.id);
+            }}
+            onMouseLeave={() => {
+              if (collocation) setHoveredCollocationId(null);
+            }}
+            onFocus={() => {
+              if (collocation) setHoveredCollocationId(collocation.id);
+            }}
+            onBlur={() => {
+              if (collocation) setHoveredCollocationId(null);
+            }}
+            onTouchStart={() => handleTouchStart(token, index)}
             onTouchEnd={handleTouchEnd}
             onTouchCancel={handleTouchEnd}
-            title={`${token.meaningTr} (${token.phonetic})`}
-            className={`group relative inline-flex items-baseline min-h-[44px] px-1.5 py-0.5 rounded-lg border-b-2 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 ${posUnderline} ${
+            title={tooltipParts.join(' · ')}
+            className={`group relative inline-flex items-baseline min-h-[44px] px-1.5 py-0.5 rounded-lg border-b-2 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 ${
+              collocation && !settings.showColorCoding
+                ? 'border-dashed border-teal-500/70 dark:border-teal-400/60'
+                : posUnderline
+            } ${
               isSelected
                 ? 'bg-teal-500/15 dark:bg-teal-400/20'
-                : 'hover:bg-slate-200/60 dark:hover:bg-slate-800/70'
+                : isCollocationActive
+                  ? 'bg-amber-100/75 dark:bg-amber-900/35'
+                  : 'hover:bg-slate-200/60 dark:hover:bg-slate-800/70'
             }`}
           >
             <span className={posColor}>{stemText}</span>
@@ -91,6 +143,16 @@ export const ArabicTokenView: React.FC<ArabicTokenViewProps> = ({
               >
                 {pronounText}
               </span>
+            )}
+            {collocation && (
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none absolute inset-x-1 -bottom-[5px] h-[2px] border-b border-dashed transition-opacity ${
+                  isCollocationActive
+                    ? 'border-amber-600 dark:border-amber-400 opacity-100'
+                    : 'border-teal-600/65 dark:border-teal-400/60 opacity-80'
+                }`}
+              />
             )}
           </button>
         );

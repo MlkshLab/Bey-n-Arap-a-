@@ -5,11 +5,14 @@ import type {
   DialogueTopic,
   IrabDocument,
   LeveledStory,
+  PartOfSpeech,
   SentenceExercise,
   TashkeelAnalysisDocument,
+  WordContextExplanation,
   WordTasrifResult,
 } from '../types/arabic';
 import { getCachedAI, setCachedAI } from './cacheDb';
+import { normalizeArabicForCompare, normalizeArabicWordId } from '../utils/arabicText';
 
 async function postJson<T>(
   url: string,
@@ -351,7 +354,7 @@ export async function analyzeTashkeelPassage(
       '/api/tashkeel/analyze',
       { rawText: clean, tokens },
       1,
-      80000
+      115000
     );
     if (
       data.document &&
@@ -368,5 +371,180 @@ export async function analyzeTashkeelPassage(
   inFlightTashkeelRequests.set(key, requestPromise);
   return requestPromise;
 }
+
+interface RawServerWordContext {
+  source: 'ai';
+  whyHereTr: string;
+  irabRoleTr: string;
+  harakaReasonTr: string;
+  governorAr?: string;
+  governorRelationTr?: string;
+  collocation?: {
+    arabic: string;
+    phonetic: string;
+    meaningTr: string;
+    kind: 'kalip' | 'harf_i_cer';
+    pos: PartOfSpeech;
+    usageTemplateTr: string;
+    noteTr: string;
+    matchedWordsAr?: string[];
+  } | null;
+}
+
+const inFlightContextRequests = new Map<string, Promise<WordContextExplanation>>();
+
+function mapMatchedWordsToIndices(
+  matchedWordsAr: string[] | undefined,
+  sentenceTokens: ArabicToken[] | undefined,
+  activeIndex: number | undefined
+): number[] {
+  if (!sentenceTokens || sentenceTokens.length === 0) return [];
+  const normTargets = (matchedWordsAr || [])
+    .map((w) => normalizeArabicForCompare(w))
+    .filter(Boolean);
+  if (normTargets.length === 0) {
+    return typeof activeIndex === 'number' && activeIndex >= 0 ? [activeIndex] : [];
+  }
+
+  const indices: number[] = [];
+  const used = new Set<number>();
+  for (const target of normTargets) {
+    // Prefer closest occurrence to activeIndex when repeated
+    let bestIdx = -1;
+    let bestDist = Infinity;
+    sentenceTokens.forEach((tok, idx) => {
+      if (used.has(idx)) return;
+      const normTok = normalizeArabicForCompare(tok.surface);
+      if (normTok === target || (target.length >= 2 && normTok.includes(target))) {
+        const dist = typeof activeIndex === 'number' && activeIndex >= 0 ? Math.abs(idx - activeIndex) : idx;
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = idx;
+        }
+      }
+    });
+    if (bestIdx >= 0) {
+      used.add(bestIdx);
+      indices.push(bestIdx);
+    }
+  }
+  if (typeof activeIndex === 'number' && activeIndex >= 0 && !indices.includes(activeIndex)) {
+    indices.push(activeIndex);
+  }
+  return indices.sort((a, b) => a - b);
+}
+
+function buildWordContextCacheKey(
+  word: string,
+  sentence: string,
+  tokenIndex?: number
+): string {
+  const cleanWord = word.trim();
+  const cleanSentence = sentence.trim().slice(0, 600);
+  const tokenIdx =
+    typeof tokenIndex === 'number' && tokenIndex >= 0 ? tokenIndex : -1;
+  return `word_ctx_v1:${cleanWord}:${tokenIdx}:${cleanSentence}`;
+}
+
+function hydrateWordContext(
+  raw: RawServerWordContext,
+  options?: {
+    tokenIndex?: number;
+    sentenceTokens?: ArabicToken[];
+  }
+): WordContextExplanation {
+  return {
+    source: 'ai',
+    whyHereTr: raw.whyHereTr,
+    irabRoleTr: raw.irabRoleTr,
+    harakaReasonTr: raw.harakaReasonTr,
+    governorAr: raw.governorAr,
+    governorRelationTr: raw.governorRelationTr,
+    collocation: raw.collocation
+      ? {
+          id: `ai_col_${normalizeArabicWordId(raw.collocation.arabic)}`,
+          arabic: raw.collocation.arabic,
+          phonetic: raw.collocation.phonetic,
+          meaningTr: raw.collocation.meaningTr,
+          kind: raw.collocation.kind,
+          pos: raw.collocation.pos,
+          usageTemplateTr: raw.collocation.usageTemplateTr,
+          noteTr: raw.collocation.noteTr,
+          matchedTokenIndices: mapMatchedWordsToIndices(
+            raw.collocation.matchedWordsAr,
+            options?.sentenceTokens,
+            options?.tokenIndex
+          ),
+        }
+      : null,
+  };
+}
+
+export async function getCachedWordContextExplanation(
+  word: string,
+  sentence: string,
+  options?: {
+    tokenIndex?: number;
+    sentenceTokens?: ArabicToken[];
+  }
+): Promise<WordContextExplanation | null> {
+  const key = buildWordContextCacheKey(word, sentence, options?.tokenIndex);
+  const cached = await getCachedAI<RawServerWordContext>(key);
+  if (cached && cached.whyHereTr) {
+    return hydrateWordContext(cached, options);
+  }
+  return null;
+}
+
+export async function fetchWordContextExplanation(
+  word: string,
+  sentence: string,
+  options?: {
+    pos?: PartOfSpeech;
+    tokenIndex?: number;
+    sentenceTokens?: ArabicToken[];
+  }
+): Promise<WordContextExplanation> {
+  const cleanWord = word.trim();
+  const cleanSentence = sentence.trim().slice(0, 600);
+  const tokenIdx =
+    typeof options?.tokenIndex === 'number' && options.tokenIndex >= 0
+      ? options.tokenIndex
+      : -1;
+  const key = buildWordContextCacheKey(cleanWord, cleanSentence, tokenIdx);
+
+  const cached = await getCachedAI<RawServerWordContext>(key);
+  if (cached && cached.whyHereTr) {
+    return hydrateWordContext(cached, options);
+  }
+
+  const existing = inFlightContextRequests.get(key);
+  if (existing) return existing;
+
+  const requestPromise = (async () => {
+    const data = await postJson<{ context: RawServerWordContext }>(
+      '/api/word/context',
+      {
+        word: cleanWord,
+        sentence: cleanSentence,
+        pos: options?.pos,
+        tokenIndex: tokenIdx >= 0 ? tokenIdx : undefined,
+      },
+      1,
+      35000
+    );
+    if (data.context && data.context.whyHereTr) {
+      await setCachedAI(key, data.context);
+      return hydrateWordContext(data.context, options);
+    }
+    throw new Error('Bağlam açıklaması alınamadı.');
+  })().finally(() => {
+    inFlightContextRequests.delete(key);
+  });
+
+  inFlightContextRequests.set(key, requestPromise);
+  return requestPromise;
+}
+
 
 
