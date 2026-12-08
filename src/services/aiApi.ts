@@ -1,3 +1,4 @@
+import { getOrFetchCached } from '../utils/smartApiCache';
 import type {
   ArabicSentence,
   ArabicToken,
@@ -14,16 +15,20 @@ import type {
 import { getCachedAI, setCachedAI } from './cacheDb';
 import { normalizeArabicForCompare, normalizeArabicWordId } from '../utils/arabicText';
 
-async function postJson<T>(
+// Déduplication des requêtes simultanées identiques avant appel réseau
+const inFlightPostRequests = new Map<string, Promise<unknown>>();
+
+async function executePostJson<T>(
   url: string,
-  body: unknown,
-  retries = 1,
-  timeoutMs = 65000
+  serializedBody: string,
+  retries: number,
+  timeoutMs: number
 ): Promise<T> {
   let lastError: Error | null = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    let nonRetryable = false;
     try {
       const res = await fetch(url, {
         method: 'POST',
@@ -32,7 +37,7 @@ async function postJson<T>(
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
-        body: JSON.stringify(body),
+        body: serializedBody,
         signal: controller.signal,
       });
       clearTimeout(timeoutId);
@@ -46,6 +51,10 @@ async function postJson<T>(
       }
       const data = await res.json().catch(() => null);
       if (!res.ok || !data) {
+        if (res.status >= 400 && res.status < 500) {
+          nonRetryable = true;
+          throw new Error(data?.error || 'İstek işlenirken bir hata oluştu.');
+        }
         if (res.status >= 500 && attempt < retries) {
           await new Promise((r) => setTimeout(r, 900));
           continue;
@@ -60,6 +69,9 @@ async function postJson<T>(
       } else {
         lastError = err instanceof Error ? err : new Error('Bağlantı hatası oluştu.');
       }
+      if (nonRetryable) {
+        throw lastError;
+      }
       if (attempt < retries) {
         await new Promise((r) => setTimeout(r, 900));
         continue;
@@ -67,6 +79,37 @@ async function postJson<T>(
     }
   }
   throw lastError || new Error('İstek işlenemedi.');
+}
+
+async function postJson<T>(
+  url: string,
+  body: unknown,
+  retries = 1,
+  timeoutMs = 65000
+): Promise<T> {
+  const serializedBody = JSON.stringify(body ?? {});
+  const dedupKey = `${url}::${serializedBody}`;
+
+  const existing = inFlightPostRequests.get(dedupKey);
+  if (existing) {
+    return existing as Promise<T>;
+  }
+
+  const requestPromise = getOrFetchCached<T>(
+    {
+      model: 'fetch-http',
+      prompt: url,
+      params: { body: serializedBody },
+      contextScope: 'src/services/aiApi.ts:module_scope',
+      ttlMs: 30 * 60 * 1000,
+    },
+    () => executePostJson<T>(url, serializedBody, retries, timeoutMs)
+  ).finally(() => {
+    inFlightPostRequests.delete(dedupKey);
+  });
+
+  inFlightPostRequests.set(dedupKey, requestPromise);
+  return requestPromise;
 }
 
 export async function analyzeArabicPassage(text: string): Promise<ArabicSentence[]> {
